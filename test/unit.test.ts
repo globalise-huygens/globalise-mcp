@@ -330,6 +330,12 @@ describe('search on globalise.nl', () => {
     expect(link.differences?.[0]).toMatch(/spelling variants/);
   });
 
+  it('never leaves one term in a proximity group', async () => {
+    const link = await portalSearch({ tree: parse('(within:"Kerala" peper)~10') });
+    expect(link.query).toBe('peper');
+    expect(link.not_in_link?.some((n) => /proximity/.test(n))).toBe(true);
+  });
+
   it('escapes markdown in labels', () => {
     expect(queryMarkdown([{ pill: { field: 'place', id: 'place:X', label: 'a [b]_c' } }])).toBe('📍 place: **a \\[b\\]\\_c**');
     expect(encodePill({ field: 'person', id: 'person:Person_1', label: 'Jan|Coen' })).toBe('@{person|person%3APerson_1|Jan%7CCoen}');

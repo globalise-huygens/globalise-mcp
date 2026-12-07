@@ -1,5 +1,7 @@
 // End-to-end check against the live Globalise services: connects an MCP client to the server
-// in-process and calls every tool once. Run with: npm run smoke
+// in-process, calls every tool once and checks parts of the answers (search links, translations).
+// Run with: pnpm smoke. SMOKE_LINKS=<file> writes every search link it saw to that file, one per line.
+import { writeFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/server.ts';
@@ -12,19 +14,52 @@ await client.connect(clientTransport);
 const tools = await client.listTools();
 console.log('tools:', tools.tools.map((t) => t.name).join(', '));
 
-const calls: Array<[string, Record<string, unknown>]> = [
+type Check = (result: any) => string | null;
+
+// Checks of the search link that every search tool returns (search_on_globalise_nl).
+const links = new Set<string>();
+function portalLink(link: any, expect: { pills?: string[]; tab?: string; text?: string; notInLink?: RegExp } = {}): string | null {
+  if (!link || typeof link.url !== 'string') return 'no search_on_globalise_nl';
+  const url = new URL(link.url);
+  if (url.origin !== 'https://globalise.nl' || url.pathname !== '/search') return `not a search url: ${link.url}`;
+  if ((url.searchParams.get('q') ?? '') !== link.query) return `q of the url (${url.searchParams.get('q')}) is not the query (${link.query})`;
+  if (!link.markdown?.startsWith('[🔎 ') || !link.markdown.endsWith(`](${link.url})`)) return `markdown is not a link to the url: ${link.markdown}`;
+  for (const pill of expect.pills ?? []) if (!link.query.includes(pill)) return `query has no ${pill}: ${link.query}`;
+  if (expect.tab && url.searchParams.get('tab') !== expect.tab) return `tab is ${url.searchParams.get('tab')}, not ${expect.tab}`;
+  if (expect.text && !link.query.includes(expect.text)) return `query has no ${expect.text}: ${link.query}`;
+  if (expect.notInLink && !(link.not_in_link ?? []).some((n: string) => expect.notInLink!.test(n))) return `not_in_link does not mention ${expect.notInLink}`;
+  links.add(link.url);
+  return null;
+}
+const documentsLink = (expect?: Parameters<typeof portalLink>[1]): Check => (r) => portalLink(r.search_on_globalise_nl, expect);
+
+function translation(t: any): string | null {
+  if (!t) return 'no translation';
+  if (t.available !== true) return `translation not available: ${JSON.stringify(t)}`;
+  if (!t.made_by || !/machine translation/i.test(t.note ?? '')) return 'translation without made_by or warning';
+  if (!String(t.viewer_url ?? '').endsWith('?view=translation')) return `translation viewer_url: ${t.viewer_url}`;
+  links.add(t.viewer_url);
+  return null;
+}
+
+const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['globalise_about', { topic: 'data_model' }],
   ['search_reference_data', { query: 'Amsterdam', kinds: ['places'], limit: 3 }],
   ['search_reference_data', { query: 'koopman', kinds: ['concepts', 'persons'], limit: 3 }],
-  ['search_documents', { query: '(place:GLOB2_937 timmerman)~10', page_size: 2, snippets_per_document: 2 }],
-  ['search_documents', { query: 'peper', settlement: 'Malabar', year_from: 1700, year_to: 1710, page_size: 2, sort: 'date_asc' }],
-  ['search_documents', { entities: ['gzm_ship0511'], page_size: 2 }],
-  ['analyze_distribution', { query: 'annotation:Attack', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }],
+  ['search_documents', { query: '(place:GLOB2_937 timmerman)~10', page_size: 2, snippets_per_document: 2 }, documentsLink({ pills: ['@{place|place%3AGLOB2_937|'], text: 'timmerman)~10' })],
+  ['search_documents', { query: '(amsterdam apeldoorn)~5 profession:scheepstimmerman', page_size: 1 }, (r) =>
+    r.search_on_globalise_nl?.url === 'https://globalise.nl/search?q=%28amsterdam+apeldoorn%29%7E5+%40%7Bprofession%7Cthesaurus%253Aa9c41960-a8b5-4e96-95bb-68f8f22e35ef%7Cship%2520carpenter%7D'
+      ? portalLink(r.search_on_globalise_nl)
+      : `url differs from the portal's own: ${r.search_on_globalise_nl?.url}`],
+  ['search_documents', { query: 'peper', settlement: 'Malabar', year_from: 1700, year_to: 1710, page_size: 2, sort: 'date_asc' }, documentsLink({ text: 'peper settlement:Malabar year:1700-1710' })],
+  ['search_documents', { entities: ['gzm_ship0511'], page_size: 2 }, documentsLink({ pills: ['@{ship|ship%3Agzm_ship0511|'] })],
+  ['analyze_distribution', { query: 'annotation:Attack', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:Attack' })],
+  ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
   ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }],
-  ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }],
+  ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }, documentsLink({ text: 'slaven', notInLink: /region/ })],
   ['explore_places', { region: { within: 'Kerala' }, limit: 5 }],
   ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, year_from: 1700, year_to: 1710, page_size: 2 }],
-  ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }],
+  ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }, (r) => (r.search_on_globalise_nl?.query === 'peper' ? portalLink(r.search_on_globalise_nl, { notInLink: /proximity/ }) : `query is not peper: ${r.search_on_globalise_nl?.query}`)],
   ['analyze_distribution', { query: 'peper', region: { bbox: { south: -9, west: 105, north: -5, east: 115 } }, dimensions: ['place'], top: 5 }],
   ['get_record', { id: 'GLOB2_937' }],
   ['get_record', { id: 'Person_100901' }],
@@ -33,29 +68,44 @@ const calls: Array<[string, Record<string, unknown>]> = [
   ['get_record', { id: 'inventory:1968' }],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }],
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', quote: 'Specificatie van alle soodanige dranken', image: 'quote' }],
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_2462_1575', text: 'none', annotations: false }, (r) => translation(r.translation)],
+  ['get_document', { document_id: 'NL-HaNA_1.04.02_2462_1574-1604', text_format: 'none', translation: 'pages', max_chars: 1500, translation_from_scan: 3 }, (r) =>
+    translation(r.translation) ??
+    (r.translation.pages?.[0]?.position_in_document !== 3 ? `first translated page is not scan 3: ${JSON.stringify(r.translation.pages?.[0])}` : null) ??
+    (r.translation.has_more !== true ? 'no has_more for a long document' : null)],
   ['browse_concepts', { concept: 'steward', limit: 5 }],
   ['browse_concepts', {}],
-  ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }],
+  ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }, (r) => portalLink(r.search_on_globalise_nl, { tab: 'persons', pills: ['@{profession|thesaurus%3A'] })],
   ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }],
   ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }],
-  ['search_reference_data', { kinds: ['ships'], place: 'Batavia', year_from: 1700, year_to: 1710, limit: 3, count_mentions: false }],
-  ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }],
+  ['search_reference_data', { kinds: ['ships'], place: 'Batavia', year_from: 1700, year_to: 1710, limit: 3, count_mentions: false }, (r) =>
+    portalLink(r.search_on_globalise_nl?.ships, { tab: 'ships', pills: ['@{place|place%3AGLOB2_894|'], text: 'year:1700-1710' })],
+  ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }, (r) => portalLink(r.search_on_globalise_nl?.persons, { tab: 'persons', text: 'Pieter Both' })],
   ['get_record', { id: 'CU_Uijt_1065' }],
   ['corpus_statistics', {}],
 ];
 
 let failures = 0;
-for (const [name, args] of calls) {
+for (const [name, args, check] of calls) {
   const started = Date.now();
   const result = await client.callTool({ name, arguments: args });
   const content = result.content as Array<{ type: string; text?: string; data?: string }>;
   const text = content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
   const images = content.filter((c) => c.type === 'image').length;
-  if (result.isError) failures += 1;
-  console.log(`\n=== ${name} ${JSON.stringify(args)} — ${Date.now() - started} ms${result.isError ? ' — ERROR' : ''}${images ? ` — ${images} image(s)` : ''}`);
+  let problem: string | null = null;
+  if (!result.isError && check) {
+    try {
+      problem = check(JSON.parse(content.find((c) => c.type === 'text')?.text ?? '{}'));
+    } catch (error) {
+      problem = `check failed: ${error instanceof Error ? error.message : error}`;
+    }
+  }
+  if (result.isError || problem) failures += 1;
+  console.log(`\n=== ${name} ${JSON.stringify(args)} — ${Date.now() - started} ms${result.isError ? ' — ERROR' : ''}${problem ? ` — CHECK FAILED: ${problem}` : check ? ' — checked' : ''}${images ? ` — ${images} image(s)` : ''}`);
   console.log(text.slice(0, Number(process.env.SMOKE_CHARS ?? 1500)));
 }
 
 await client.close();
-console.log(`\n${calls.length - failures}/${calls.length} calls succeeded`);
+if (process.env.SMOKE_LINKS) writeFileSync(process.env.SMOKE_LINKS, [...links].join('\n') + '\n');
+console.log(`\n${calls.length - failures}/${calls.length} calls succeeded${calls.some((c) => c[2]) ? ` (${calls.filter((c) => c[2]).length} with checks)` : ''}`);
 process.exit(failures ? 1 : 0);

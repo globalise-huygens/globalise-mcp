@@ -150,8 +150,13 @@ class Builder {
       case 'field':
         return this.chip(node.chip);
       case 'prox': {
-        const inner = join(node.items.map((item) => this.proxItem(item)), ' ');
-        return inner.length ? [{ text: '(' }, ...inner, { text: `)~${node.slop}` }] : [];
+        // The portal needs two terms in ( … )~N: with one left (a region was dropped), it is that term alone.
+        const items = node.items.map((item) => this.proxItem(item)).filter((parts) => parts.length);
+        if (items.length < 2) {
+          if (items.length && node.items.length > 1) this.notInLink.push(`the proximity ~${node.slop}: with the region left out only one term remains, so the link searches for it anywhere in the document`);
+          return items[0] ?? [];
+        }
+        return [{ text: '(' }, ...join(items, ' '), { text: `)~${node.slop}` }];
       }
       case 'not': {
         const inner = this.node(node.inner, false, false);
