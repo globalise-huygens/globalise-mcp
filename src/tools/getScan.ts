@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { scanViewerToolMeta } from '../apps/scanViewer.ts';
+import { pageTranslation, TRANSLATION_NOTE } from '../globalise/translations.ts';
 import { config } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentContainsScan, documentScanIds, iiifImageUrl, parseId, scanRef, uriFor, viewerUrlForScan } from '../globalise/ids.ts';
@@ -15,6 +16,7 @@ type Args = {
   quote?: string;
   image?: 'none' | 'page' | 'quote';
   image_width?: number;
+  translation?: boolean;
 };
 
 export function registerGetScan(server: McpServer) {
@@ -23,7 +25,7 @@ export function registerGetScan(server: McpServer) {
     {
       title: 'Look at a scan (page) and verify a passage',
       description:
-        'Returns one scanned page: its transcription (normalized = reading text; diplomatic = line-by-line HTR output), the entity/event annotations on it, the document it belongs to, the IIIF image URL and a link to open it in the Globalise viewer (scan with transcription, annotations and translation; always offer this link to the user as the best place to read the page). Set quote to locate a passage on the page; set image to "quote" to receive a crop of that passage, or "page" to receive the whole page, so you can check the transcription against the handwriting yourself.',
+        'Returns one scanned page: its transcription (normalized = reading text; diplomatic = line-by-line HTR output), the entity/event annotations on it (each with a viewer link that opens the scan with that mention highlighted), the English machine translation of the page (when there is one), the document it belongs to, the IIIF image URL and a link to open it in the Globalise viewer (scan with transcription, annotations and translation; always offer this link to the user as the best place to read the page). Set quote to locate a passage on the page; set image to "quote" to receive a crop of that passage, or "page" to receive the whole page, so you can check the transcription against the handwriting yourself.',
       inputSchema: {
         scan_id: z.string().describe('Scan id, e.g. NL-HaNA_1.04.02_1968_0347 (or a canvas URI). Get these from get_document or search results.'),
         text: z.enum(['normalized', 'diplomatic', 'both', 'none']).default('normalized'),
@@ -31,6 +33,7 @@ export function registerGetScan(server: McpServer) {
         quote: z.string().max(500).optional().describe('A passage to locate on the page (word-level, tolerant of HTR errors).'),
         image: z.enum(['none', 'page', 'quote']).default('none').describe('Return the image: the whole page, or a crop around the quote (requires quote).'),
         image_width: z.number().int().min(300).max(2000).default(1200).describe('Width in pixels of the returned image.'),
+        translation: z.boolean().default(true).describe('Include the English machine translation of the page, when there is one.'),
       },
       annotations: { ...READ_ONLY, title: 'Get scan' },
       // Clients that support MCP Apps show the Globalise viewer for this scan in the chat.
@@ -49,10 +52,13 @@ export function registerGetScan(server: McpServer) {
       ]);
 
       const located = args.quote ? locateQuote(transcription.words, args.quote) : null;
+      // The annotations whose place in the page's HTR text overlaps the located words.
+      const inQuote = located?.htr ? annotations.filter((a) => a.id && a.htr && a.htr.start < located.htr!.end && located.htr!.start < a.htr.end) : [];
       const textMode = args.text ?? 'normalized';
       const width = args.image_width ?? 1200;
       const cropUrl = located && image ? iiifImageUrl(image.service, { region: located.region, width: Math.min(width, 1600) }) : null;
 
+      const translation = args.translation === false || !document ? null : await pageTranslation(document.document_id, ref.scanId).then((t) => t ?? 'none' as const, (error: unknown) => ({ error: String(error instanceof Error ? error.message : error) }));
       const scansInDocument = document ? documentScanIds(document.document_id) : [];
       const position = scansInDocument.indexOf(ref.scanId);
 
@@ -74,11 +80,30 @@ export function registerGetScan(server: McpServer) {
         ...(args.quote
           ? {
               quote_location: located
-                ? { found: true, matched_words: located.matchedWords, quote_words: located.quoteWords, transcribed_as: located.matchedText, iiif_region: located.region }
+                ? {
+                    found: true,
+                    matched_words: located.matchedWords,
+                    quote_words: located.quoteWords,
+                    transcribed_as: located.matchedText,
+                    iiif_region: located.region,
+                    ...(inQuote.length
+                      ? { annotations_in_passage: inQuote.slice(0, 10).map((a) => ({ text: a.quote, type: a.type, viewer_url: viewerUrlForScan(ref.scanId, a.id) })), note: 'Each viewer_url opens the scan with that mention in the passage highlighted.' }
+                      : {}),
+                  }
                 : { found: false, note: 'Passage not found on this page; it may be on a neighbouring scan (try get_document with locate_quote).' },
             }
           : {}),
         ...(textMode === 'normalized' || textMode === 'both' ? { text_normalized: transcription.normalized } : {}),
+        ...(translation === null
+          ? {}
+          : {
+              translation:
+                translation === 'none'
+                  ? { available: false, note: 'This page has no English translation in the record of its document.' }
+                  : 'error' in translation
+                    ? { available: null, note: `The record of the document could not be read, so it is unknown whether this page has a translation (${translation.error}).` }
+                    : { available: true, language: translation.language, text: translation.text, made_by: translation.made_by, made_on: translation.made_on, viewer_url: translation.viewer_url, note: TRANSLATION_NOTE },
+            }),
         ...(textMode === 'diplomatic' || textMode === 'both' ? { text_diplomatic: transcription.diplomatic } : {}),
         ...(args.annotations === false
           ? {}
@@ -89,12 +114,14 @@ export function registerGetScan(server: McpServer) {
                 text: a.quote ?? a.label,
                 classification: a.classification,
                 ...(a.links.length ? { links: a.links } : {}),
+                ...(a.id ? { viewer_url: viewerUrlForScan(ref.scanId, a.id) } : {}),
               })),
+              annotations_note: 'viewer_url of an annotation opens this scan in the Globalise viewer with that mention highlighted: the most precise link to a passage on a scan.',
               ...(annotations.length > 150 ? { annotations_truncated: annotations.length } : {}),
             }),
         provenance: provenance(
-          [ref.manifestUri, `${config.dataBase}/annotations:transcriptions:${ref.scanId}`, `${config.dataBase}/annotations:entities:${ref.scanId}`, `${config.dataBase}/annotations:events:${ref.scanId}`],
-          [CAVEATS.htr, CAVEATS.annotations, 'The image is the authoritative source; the transcription is a machine reading of it.'],
+          [ref.manifestUri, ...(document ? [document.uri] : []), `${config.dataBase}/annotations:transcriptions:${ref.scanId}`, `${config.dataBase}/annotations:entities:${ref.scanId}`, `${config.dataBase}/annotations:events:${ref.scanId}`],
+          [CAVEATS.htr, CAVEATS.annotations, 'The image is the authoritative source; the transcription is a machine reading of it, and the translation a machine translation of that reading.'],
         ),
       };
 

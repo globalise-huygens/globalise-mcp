@@ -3,11 +3,12 @@
 A [Model Context Protocol](https://modelcontextprotocol.io) server that lets LLM tools (Claude,
 ChatGPT, Cursor, VS Code Copilot, …) do source-critical research in the
 [Globalise](https://globalise.nl) VOC archives: the machine transcriptions, their entity and event
-annotations, and the Globalise reference data (persons, places, ships, organisations, polities,
-thesaurus).
+annotations, their English machine translations, and the Globalise reference data (persons, places,
+ships, organisations, polities, thesaurus, conversions).
 
 Status: **prototype**. It runs against the work-in-progress indices at `search.globalise.nl` and the
-persistent data at `data.globalise.huygens.knaw.nl`.
+persistent data at `id.globalise.nl` (the old host `data.globalise.huygens.knaw.nl` is still accepted
+in input).
 
 ## What it can do
 
@@ -19,19 +20,27 @@ persistent data at `data.globalise.huygens.knaw.nl`.
 | `map_documents` | The places mentioned in a result set on a **globe / map** (MCP App: Equal Earth or orthographic, drag, zoom, click a place to list its documents); coordinates, counts and rates per 1000 for clients without apps |
 | `count_mentions` | Total occurrences of the search terms (not documents): spellings matched, mentions per decade normalised by corpus size, top documents; exact up to 500–2,000 documents, otherwise a sample estimate with a 95% interval |
 | `corpus_statistics` | Live overview figures: documents, scans, inventories, records per kind of reference data, documents with tags/linked places, optional mention estimates |
-| `search_reference_data` | Find persons, places, ships, organisations, polities and concepts by any spelling, with corpus mention counts |
+| `search_reference_data` | Find persons, places, ships, organisations, polities, concepts and currency/unit conversions by any spelling and/or by classification, place (including places within it) and period, with dates, places, types and corpus mention counts |
 | `explore_places` | Place geography: coordinates, part-of chains, contained, overlapping and nearby places; or every place in a region (within a place, bounding box, radius), with document counts |
-| `browse_concepts` | The thesaurus as a tree: vocabularies, concepts, broader/narrower, with usage counts for persons and documents |
-| `analyze_persons` | Count person records by occupation, status or identity: filters, drill-down by concept, cross-tabulation, sample persons |
+| `browse_concepts` | The thesaurus as a tree: vocabularies, concepts, every path from a top concept, broader/narrower, with usage counts for persons and documents |
+| `analyze_persons` | Count person records by occupation, status, identity, relation, **place** or **decade**: filters (concepts, places, period, name), drill-down, cross-tabulation, sample persons |
 | `get_record` | Any record by id/URI, summarised: names, statuses, dates, sources, all linked records (to navigate the graph); inventories list their documents |
-| `get_document` | A document's metadata, text (plain or with inline tags), tagged entities, scans; can locate a quote among its scans |
-| `get_scan` | One page: normalised and diplomatic transcription, annotations, IIIF image, viewer link, and the image itself (whole page or **a crop around a quoted passage**) so the model and user can check the handwriting |
+| `get_document` | A document's metadata, text (plain or with inline tags), tagged entities, scans, and the **English translation** of its pages (`translation: "pages"`, paged); can locate a quote in the text and among its scans, with a viewer link that opens the document at the passage |
+| `get_scan` | One page: normalised and diplomatic transcription, **English translation** (when the page has one), annotations (each with a viewer link that highlights it), IIIF image, viewer links (also with the translation next to the scan), and the image itself (whole page or **a crop around a quoted passage**) so the model and user can check the handwriting |
 
 Regions: `search_documents`, `analyze_distribution` and `count_mentions` take
 `region` = `{within: <place>}`, `{bbox: {south, west, north, east}}` or `{near: <place or "lat,lon">, radius_km}`
 (combined criteria are intersected), and the query language has `within:<place>`. A region is
-expanded, from the coordinates and part-of/overlap relations in `place-objects`, to the place ids
-that occur in the text. The place graph is loaded once and cached for 6 hours (`src/globalise/places.ts`).
+expanded, from the coordinates and the hierarchy paths in the object indices (`place` fields, broad
+to narrow), to the place ids that occur in the text. The place graph is loaded once and cached for 6
+hours (`src/globalise/places.ts`).
+
+The object indices (`person-objects`, `place-objects`, `ship-objects`, `organization-objects`,
+`polity-objects`, `thesaurus-objects`, `conversion-objects`) share one shape, described in
+`src/globalise/records.ts`: keys are `<kind>:<id>`, and places and classifications are paths with a
+`.tree` subfield, so a place or concept matches everything below it. The `documents` index is still
+the build of 5 November 2026 (bare ids, ids on the old host); `get_document` looks documents up by
+`identifier` so that it keeps working when it is rebuilt.
 
 The server also exposes the documentation as MCP resources (`globalise://docs/…`) and a
 `research_question` prompt.
@@ -39,7 +48,36 @@ The server also exposes the documentation as MCP resources (`globalise://docs/�
 **Transparency.** Every tool response includes a `provenance` block: the endpoints queried, the
 dated index version (e.g. `annotated-documents.2026.11.05`) and the caveats that apply to that
 particular query, such as "names matched by spelling, not id". Responses also include a
-`query_interpretation` showing how typed names were resolved to ids.
+`query_interpretation` showing how typed names were resolved to ids. The server instructions and
+`globalise_about` (topic `workflow`) require the assistant to state how certain each finding is and
+why: checked on the scan, transcription only, snippet, count, or its own interpretation. It must also
+say what is ambiguous, unclear or could not be established, and list the limitations that apply.
+
+**Search links.** Every search tool (`search_documents`, `analyze_distribution`, `count_mentions`,
+`map_documents`, `search_reference_data`, `analyze_persons`) returns `search_on_globalise_nl`: the
+same search on the portal's search page (`https://globalise.nl/search?q=…&tab=…`). It has three
+parts:
+
+- `url`: opens the search.
+- `query`: the query as the search bar holds it; pasted into the bar, it is the same search.
+- `markdown`: a link that shows the query as the search bar does. Text is in code, and each picked
+  place, person or concept is a pill with an icon, e.g.
+  ``[🔎 `(amsterdam apeldoorn)~5` 👤 profession: **ship carpenter**](https://globalise.nl/search?q=…)``.
+
+Pills are written as the portal writes them: `@{field|<kind>:<id>|label}`, each part
+percent-encoded. The assistant is told to put this link in its "Research strategy" section
+unchanged. Some parts of an MCP search cannot be expressed in the portal, such as a region with
+every place in it, or an annotation type that the portal has no field for. The link leaves those out
+and lists them in `not_in_link`. Where the portal searches differently, `differences` says how: it
+expands plain words to spelling variants, for example, and finds named records only inside a
+mention of their kind. See `src/globalise/portalSearch.ts`.
+
+**Translations.** Document records on `id.globalise.nl` carry an English translation per page
+(`part[].carries.referred_to_by`, classified `aat:300027389`), made by a language model from the
+machine transcription. `get_scan` and `get_document` return them with the model that made each one
+and a viewer link with `?view=translation`. They are labelled as unchecked machine translations,
+and the assistant is told to quote the Dutch. They are not in the search index yet, so they cannot
+be searched (`src/globalise/translations.ts`).
 
 ## Use it
 
@@ -92,7 +130,8 @@ src/
   tools/               one file per tool
   globalise/           domain logic: ids & links, ES client, query language (port of
                        globalise-search/unified), annotated-text parsing, Linked Art summaries,
-                       scan/IIIF/annotation access
+                       scan/IIIF/annotation access, object-index helpers (records.ts),
+                       links to globalise.nl/search (portalSearch.ts), translations
   util/                fetch with timeout + cache + concurrency cap, LRU cache, rate limiter
 ```
 
@@ -133,12 +172,18 @@ Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DATA_
 - Thesaurus URIs only resolve to JSON-LD with exactly `Accept: application/ld+json`. Any other
   Accept header, even one that includes it with a q-value, redirects to Skosmos HTML (404 for some
   concepts).
-- `persons.start`/`end` and `documents.dateBucket` are empty. Person records label people
-  "Person Identified by …"; names are only in the index and in `is_appellative_subject_of`.
+- `documents.dateBucket` is empty. Person records label people "Person Identified by …"; names
+  are only in the index (`title`) and in `is_appellative_subject_of`. (`person-objects` has dates;
+  the old `persons` index had none.)
+- Object indices, December 2026 build (also in DECISIONS.md 268–269 of the experimental portal):
+  some ways write a place id in small letters (`place:glob_77` for `GLOB_77`; read as the record
+  here); a few levels have no record; most persons are linked only to "Asia" (`GLOB2_903`) and to a
+  GeoNames place of origin, so person counts for Asian places are small.
 
 ## Roadmap
 
-- Use resolved dates, English translations and new reference-data fields as they land in the indices.
+- Search the English translations once they are in the search index (the portal's `translation:` field).
+- Move to the rebuilt `documents` index (prefixed ids, new host) once it lands.
 - Embed the Globalise viewer in the chat via [MCP Apps](https://modelcontextprotocol.io) (`ui://`
   resources), for clients that support it.
 - Link named persons, ships and organisations by id once the annotations carry those ids.

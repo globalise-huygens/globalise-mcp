@@ -7,8 +7,13 @@
 //   place     GLOB2_937, GLOB_126, GLOB_RT_233, NR_36, NEW_ADMIN_1076 (modern admin region)
 //   group     ORG_1                            organisations
 //   polity    Polity_100
-//   ship      gzm_ship0511                     ships; voyages are gzm_voyage0511
+//   ship      gzm_ship0511, DAS_ship1003, …    ships from several sources; voyages are gzm_voyage0511
 //   thesaurus 5b2cb1a2-fb88-...                SKOS concepts (professions, document types, ...)
+//   conversion CU_Uijt_1065                    currency/unit conversions (rates at a place and date)
+//
+// The object indices key their records as "<kind>:<id>" (place:GLOB2_937), and their hierarchy
+// fields hold such keys too; the documents index still uses the bare ids (placeId:GLOB2_937).
+// Use esId / localId to go between the two.
 
 import { config } from '../config.ts';
 
@@ -22,22 +27,35 @@ export type EntityKind =
   | 'polity'
   | 'ship'
   | 'voyage'
-  | 'thesaurus';
+  | 'thesaurus'
+  | 'conversion';
 
 export interface ParsedId {
   kind: EntityKind;
   /** The local identifier, e.g. GLOB2_937. */
   id: string;
-  /** The persistent URI, e.g. https://data.globalise.huygens.knaw.nl/hdl:20.500.14722/place:GLOB2_937 */
+  /** The persistent URI, e.g. https://id.globalise.nl/hdl:20.500.14722/place:GLOB2_937 */
   uri: string;
 }
 
-const KINDS: EntityKind[] = ['document', 'scan', 'inventory', 'person', 'place', 'group', 'polity', 'ship', 'voyage', 'thesaurus'];
+const KINDS: EntityKind[] = ['document', 'scan', 'inventory', 'person', 'place', 'group', 'polity', 'ship', 'voyage', 'thesaurus', 'conversion'];
 const SCAN_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)$/;
 const DOCUMENT_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)-(\d+)$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const uriFor = (kind: EntityKind, id: string): string => `${config.dataBase}/${kind === 'scan' ? 'canvas' : kind}:${id}`;
+
+/** The key of a record in its object index: place:GLOB2_937, thesaurus:<uuid>, group:ORG_1. */
+export const esId = (kind: EntityKind, id: string): string => `${kind}:${localId(id)}`;
+
+/** The bare id of an object-index key or a way level: place:GLOB2_937 → GLOB2_937. Bare ids are returned as they are. */
+export const localId = (key: string): string => /^(?:person|place|ship|group|polity|thesaurus|conversion|voyage|document|canvas|inventory):(.+)$/.exec(key)?.[1] ?? key;
+
+/** The levels of a way in a hierarchy field, broad to narrow: "place:A|place:B" → ["A", "B"]. */
+export const wayLevels = (way: string): string[] => way.split('|').filter(Boolean).map(localId);
+
+/** The levels of a way that a record ends at: the last level of each way, without repeats. */
+export const wayLeaves = (ways: unknown): string[] => [...new Set((Array.isArray(ways) ? ways : ways ? [ways] : []).map((w) => wayLevels(String(w)).at(-1)).filter((x): x is string => !!x))];
 
 /** Recognises a bare id, a `kind:id` pair, or a full persistent URI. Returns null when unrecognised. */
 export function parseId(input: string): ParsedId | null {
@@ -69,8 +87,10 @@ function guessKind(id: string): EntityKind | null {
   if (/^(GLOB[\w]*|NR|NEW_ADMIN[A-Z_]*)_\w+$/.test(id)) return 'place';
   if (/^ORG_\w+$/i.test(id)) return 'group';
   if (/^Polity_\w+$/i.test(id)) return 'polity';
-  if (/ship\w*$/i.test(id) && /^gzm_ship/i.test(id)) return 'ship';
-  if (/^gzm_voyage/i.test(id)) return 'voyage';
+  // Ships come from several sources: gzm_ship…, DAS_ship…, bgb_ship…, monsoon_traders_ship…, leenstra_ship…
+  if (/^[a-z][a-z_]*_ship\d+(_\d+)?$/i.test(id)) return 'ship';
+  if (/^[a-z][a-z_]*_voyage\d+(_\d+)?$/i.test(id)) return 'voyage';
+  if (/^(CU|UC)_\w+$/.test(id)) return 'conversion';
   if (UUID_RE.test(id)) return 'thesaurus';
   if (/^\d+[A-Za-z]?$/.test(id)) return 'inventory';
   return null;
@@ -123,19 +143,34 @@ export function documentInventory(documentId: string): string | null {
   return DOCUMENT_RE.exec(documentId)?.[2] ?? SCAN_RE.exec(documentId)?.[2] ?? null;
 }
 
+// --- Links into the Globalise viewer -----------------------------------------------------------
+// The viewer's paths name an inventory, a scan or a document by their page numbers
+// (createViewerPath in the portal's @globalise/common/uri):
+//   /hdl:20.500.14722/inventory:1968               an inventory
+//   /hdl:20.500.14722/inventory:1968/0347          a scan
+//   /hdl:20.500.14722/inventory:1968/0347-0350     a document
+// The viewer finds the manifest and canvas itself from the path; the url parameters it reads are
+// those of the search (q, facets), `snippet` (a hit to open), `hit-index`, `annotation` (a mention
+// to highlight on a scan) and `view` (validateManifestUrlParams in @globalise/router).
+
+const viewerPath = (inventory: string, pages?: string): string =>
+  `${config.portalBase}/hdl:20.500.14722/inventory:${encodeURIComponent(inventory)}${pages ? `/${pages}` : ''}`;
+
 /**
- * Opens a scan in the Globalise viewer (transcription next to the facsimile). The path names the
- * inventory and the scan's page number (NL-HaNA_1.04.02_1053_0002 → inventory:1053/0002); the
- * manifest parameter tells the viewer which inventory to load and canvas names the scan in full.
- * Same pattern as viewerUrl() in globalise-search (unified/api.js).
+ * Opens a scan in the Globalise viewer (transcription next to the facsimile). With an annotation
+ * (the id of an entity or event annotation on that scan, as get_scan lists them), the viewer
+ * highlights that mention on the scan.
  */
-export function viewerUrlForScan(scanId: string): string | null {
+export function viewerUrlForScan(scanId: string, annotationId?: string | null, view?: 'translation'): string | null {
   const ref = scanRef(scanId);
   if (!ref) return null;
   const page = scanId.split('_').pop()!;
-  const params = new URLSearchParams({ manifest: ref.manifestUri, canvas: ref.canvasUri });
-  return `${config.portalBase}/hdl:20.500.14722/inventory:${encodeURIComponent(ref.inventory)}/${page}?${params}`;
+  const params = new URLSearchParams({ ...(annotationId ? { annotation: annotationId } : {}), ...(view ? { view } : {}) });
+  return `${viewerPath(ref.inventory, page)}${params.size ? `?${params}` : ''}`;
 }
+
+/** The viewer on a scan with the English translation of the page next to it. */
+export const viewerUrlForTranslation = (scanId: string): string | null => viewerUrlForScan(scanId, null, 'translation');
 
 /** A search to highlight in the viewer: `q` in the portal's syntax, `snippet` a piece of text around one hit. */
 export interface ViewerHighlight {
@@ -144,25 +179,19 @@ export interface ViewerHighlight {
 }
 
 /**
- * Opens a document in the viewer. Without a highlight: at its first scan. With one (as links from
- * globalise.nl/search do): the viewer runs `q` on the document, highlights every hit, and opens the
- * scan that holds `snippet`, marking that hit. No canvas is sent then, so the viewer finds the scan
- * itself; if it can't place the snippet it says "Search result could not be located".
+ * Opens a document in the viewer. Without a highlight: at its first scan. With one (as the links of
+ * globalise.nl/search do): the viewer runs `q` on the document, highlights every hit, finds
+ * `snippet` in the text of the document (exactly, as a substring) and opens the scan of the hit
+ * inside it, which it places with the portal's offset database. If it can't find the snippet it
+ * says "Search result could not be located" and shows the first hit.
  */
 export function viewerUrlForDocument(documentId: string, highlight?: ViewerHighlight | null): string | null {
-  const first = documentScanIds(documentId)[0];
-  if (!first) return null;
-  if (!highlight?.q || !highlight.snippet) return viewerUrlForScan(first);
-  const ref = scanRef(first)!;
-  const params = new URLSearchParams({
-    q: highlight.q,
-    manifest: ref.manifestUri,
-    document: documentId,
-    documentId,
-    snippet: highlight.snippet,
-  });
-  const pages = documentId.split('_').pop()!;
-  return `${config.portalBase}/hdl:20.500.14722/inventory:${encodeURIComponent(ref.inventory)}/${pages}?${params}`;
+  const match = DOCUMENT_RE.exec(documentId);
+  if (!match) return SCAN_RE.test(documentId) ? viewerUrlForScan(documentId) : null;
+  const [, , inventory, from, to] = match;
+  const path = viewerPath(inventory, `${from}-${to}`);
+  if (!highlight?.q || !highlight.snippet) return path;
+  return `${path}?${new URLSearchParams({ q: highlight.q, snippet: highlight.snippet })}`;
 }
 
 /** The portal's object card for any reference record (person, place, ship, concept, ...). */

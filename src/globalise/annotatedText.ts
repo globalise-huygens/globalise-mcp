@@ -102,9 +102,11 @@ function trimCutMarkup(fragment: string): string {
 const SNIPPET_CONTEXT = 30; // characters on each side of the hit, extended to whole words
 
 /**
- * The viewer only locates a snippet that lies within one of its own highlight fragments around a
- * hit, and those end elsewhere than ours, so whole fragments often fail. This returns a short piece
- * of plain text around the fragment's first hit, or null when the fragment has no hit.
+ * The text of a snippet for a link into the viewer: a short piece of plain text around the
+ * fragment's first hit, or null when the fragment has no hit. The viewer finds the snippet in the
+ * text of the document with indexOf (getSnippetOffsets of the portal) and opens the hit whose
+ * start lies inside it, so the snippet must be the document's text exactly: its line breaks and
+ * double spaces are kept, only the ends are trimmed.
  */
 export function viewerSnippet(fragment: string): string | null {
   let text = '';
@@ -118,9 +120,11 @@ export function viewerSnippet(fragment: string): string | null {
     text += segment.surface;
   }
   if (!hit) return null;
-  const start = text.lastIndexOf(' ', Math.max(0, hit[0] - SNIPPET_CONTEXT)) + 1;
-  const after = text.indexOf(' ', Math.min(text.length, hit[1] + SNIPPET_CONTEXT));
-  return collapseWhitespace(text.slice(start, after < 0 ? text.length : after));
+  const before = text.slice(0, Math.max(0, hit[0] - SNIPPET_CONTEXT)).search(/\s\S*$/);
+  const start = before < 0 ? 0 : before + 1;
+  const afterAt = text.slice(Math.min(text.length, hit[1] + SNIPPET_CONTEXT)).search(/\s/);
+  const end = afterAt < 0 ? text.length : Math.min(text.length, hit[1] + SNIPPET_CONTEXT) + afterAt;
+  return text.slice(start, end).trim();
 }
 
 const MAX_HIT_TERMS = 20;

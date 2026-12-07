@@ -9,6 +9,7 @@ import { hasRegion, resolveRegion, settlementsIn, type RegionSpec } from '../glo
 import { buildDocumentQuery, buildHighlightQuery, collectChips, dateOverlap, fieldClause, parse, type Chip, type FieldKey, type Node } from '../globalise/query.ts';
 import { CAVEATS } from './common.ts';
 import { explainPlaces } from './placeExplanation.ts';
+import { portalSearch, type PortalSearch } from '../globalise/portalSearch.ts';
 
 export const regionShape = z
   .object({
@@ -76,6 +77,8 @@ export interface BuiltDocumentQuery {
   caveats: string[];
   /** Which place data and mentions the search used, what it left out, limitations; null without places. */
   placeExplanation: Record<string, unknown> | null;
+  /** The same search on globalise.nl/search, for the user to open and check. */
+  portal: PortalSearch;
 }
 
 export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocumentQuery> {
@@ -140,5 +143,10 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   if (allChips.some((c) => ['role', 'concept'].includes(c.fieldKey))) caveats.push(CAVEATS.roles);
 
   const placeExplanation = await explainPlaces({ chips: allChips, region: args.region, scope: args.region_applies_to, regionSettlements });
-  return { query, highlight, tree, chips: allChips, resolutions, caveats, placeExplanation };
+  const regionNotInLink =
+    hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'mentions'
+      ? [`region ${JSON.stringify(args.region)} as place of writing: the portal has no regions yet; the link searches without it (add settlement: values by hand)`]
+      : [];
+  const portal = await portalSearch({ tree, chips, yearFrom: args.year_from, yearTo: args.year_to, notInLink: regionNotInLink });
+  return { query, highlight, tree, chips: allChips, resolutions, caveats, placeExplanation, portal };
 }

@@ -32,6 +32,7 @@ export const CAVEATS = {
   regions: 'Regions are built from the place records: coordinates are single points (no boundaries; a large region such as a kingdom or island has one point), "part of" relations are recorded for only some places, and places without coordinates never fall inside a box or radius. Only mentions linked to a place id are found; unlinked or mislinked mentions are missed. Check region.top_linked_places in query_interpretation.',
   documents: 'Document boundaries, titles and dates are partly automatically derived; dates can be year-level approximations.',
   referenceData: 'Reference records are compiled from several sources and may be incomplete or undisambiguated; check the cited sources.',
+  translation: 'English translations are machine translations by a language model of the machine transcription: unchecked, with the errors of both. Quote and cite the Dutch; translations cannot be searched yet.',
   verify: 'Verify quotations, names and numbers on the scan (get_scan with quote=...) before relying on them.',
 } as const;
 

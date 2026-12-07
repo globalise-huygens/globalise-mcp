@@ -33,6 +33,15 @@ const calls: Array<[string, Record<string, unknown>]> = [
   ['get_record', { id: 'inventory:1968' }],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }],
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', quote: 'Specificatie van alle soodanige dranken', image: 'quote' }],
+  ['browse_concepts', { concept: 'steward', limit: 5 }],
+  ['browse_concepts', {}],
+  ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }],
+  ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }],
+  ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }],
+  ['search_reference_data', { kinds: ['ships'], place: 'Batavia', year_from: 1700, year_to: 1710, limit: 3, count_mentions: false }],
+  ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }],
+  ['get_record', { id: 'CU_Uijt_1065' }],
+  ['corpus_statistics', {}],
 ];
 
 let failures = 0;

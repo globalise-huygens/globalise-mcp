@@ -1,7 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config, INDICES } from '../config.ts';
-import { conceptRecord, conceptSchemes, resolveConceptInput, type ConceptRef } from '../globalise/concepts.ts';
+import { conceptLabels, conceptPaths, conceptRecord, conceptSchemes, resolveConceptInput, type ConceptRef } from '../globalise/concepts.ts';
+import { conceptClause } from '../globalise/records.ts';
 import { esMsearch } from '../globalise/es.ts';
 import { objectCardUrl, uriFor } from '../globalise/ids.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
@@ -23,7 +24,7 @@ export function registerBrowseConcepts(server: McpServer) {
     {
       title: 'Browse the thesaurus hierarchy',
       description:
-        'Shows the Globalise thesaurus as a tree. Without concept: the vocabularies (occupations, statuses, ethnic/religious/caste categories, commodities, document types, place types, ...). With a concept (id or label) or vocabulary id: its labels, definition, broader concepts and narrower concepts, each with how often it is used: persons with it as occupation/status/identity, and documents with it as role tag, profession or document type (narrower concepts included, except role tags). Use the ids in analyze_persons (under, filters), search_documents and analyze_distribution.',
+        'Shows the Globalise thesaurus as a tree. Without concept: the vocabularies (occupations, statuses, ethnic/religious/caste categories, commodities, document types, place types, ...). With a concept (id or label) or vocabulary id: its labels, definition, every path from a top concept down to it (a concept can sit under several broader concepts), broader and narrower concepts, each with how often it is used: persons with it as occupation/status/identity, and documents with it as role tag, profession or document type (narrower concepts included, except role tags). Use the ids in analyze_persons (under, filters), search_reference_data, search_documents and analyze_distribution.',
       inputSchema: {
         concept: z.string().optional().describe('Concept or vocabulary id, URI or label (e.g. "Militaire beroepen", "soldaat"). Empty: list the vocabularies.'),
         offset: z.number().int().min(0).default(0),
@@ -42,7 +43,8 @@ export function registerBrowseConcepts(server: McpServer) {
       }
 
       const resolved = await resolveConceptInput(args.concept);
-      const record = await conceptRecord(resolved.id);
+      const [record, paths] = await Promise.all([conceptRecord(resolved.id), conceptPaths(resolved.id).catch(() => [] as string[][])]);
+      const pathLabels = await conceptLabels(paths.flat());
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 40;
 
@@ -64,6 +66,7 @@ export function registerBrowseConcepts(server: McpServer) {
           labels: record.labels,
           ...(record.definition ? { definition: record.definition } : {}),
           vocabularies: record.schemes,
+          ...(paths.length ? { paths_from_top_concept: paths.map((way) => way.map((id) => `${pathLabels.get(id) ?? id}`).join(' › ')) } : {}),
           broader: record.broader,
           object_card_url: objectCardUrl(uriFor('thesaurus', record.id)),
           usage: usage.get(record.id),
@@ -75,7 +78,7 @@ export function registerBrowseConcepts(server: McpServer) {
         order: countAll ? 'most used first (persons + documents)' : 'thesaurus order; too many to sort by use',
         notes: [
           'Person and document counts include narrower concepts, except role_tag, which counts documents tagging exactly this concept. Omitted counts are zero.',
-          'A concept can sit under several broader concepts, so counts of siblings can overlap.',
+          'A concept can sit under several broader concepts (see paths_from_top_concept), so counts of siblings can overlap. A path can run through a top concept of another vocabulary.',
         ],
         provenance: provenance(
           [record.uri, `${config.searchBase}/${INDICES.persons}/_search`, `${config.searchBase}/${INDICES.documents}/_search`],
@@ -95,16 +98,16 @@ async function usageOf(concepts: ConceptRef[]): Promise<Map<string, Usage>> {
   const [conceptCounts, personCounts, documentCounts] = await esMsearch([
     {
       index: 'concepts',
-      body: { size: 0, aggs: { below: filters((id) => ({ nested: { path: 'facets', query: { match_phrase: { 'facets.concept_hierarchy': id } } } })) } },
+      body: { size: 0, aggs: { below: filters((id) => conceptClause('conceptPath', id)) } },
     },
     {
       index: 'persons',
       body: {
         size: 0,
         aggs: {
-          occupation: filters((id) => ({ term: { occupations: id } })),
-          status: filters((id) => ({ term: { statuses: id } })),
-          identity: filters((id) => ({ term: { identities: id } })),
+          occupation: filters((id) => conceptClause('personOccupation', id)),
+          status: filters((id) => conceptClause('personStatus', id)),
+          identity: filters((id) => conceptClause('personIdentity', id)),
         },
       },
     },
