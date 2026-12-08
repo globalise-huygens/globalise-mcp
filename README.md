@@ -160,7 +160,36 @@ Run it as its **own container** behind Traefik (see `Dockerfile`), not inside th
 
 Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DATA_BASE`,
 `GLOBALISE_PORTAL_BASE`, `GLOBALISE_REQUEST_TIMEOUT_MS`, `GLOBALISE_MAX_CONCURRENT_UPSTREAM`,
-`GLOBALISE_CACHE_TTL_MS`, `GLOBALISE_RATE_LIMIT_PER_MINUTE`, `PORT`, `MCP_PATH`.
+`GLOBALISE_CACHE_TTL_MS`, `GLOBALISE_RATE_LIMIT_PER_MINUTE`, `GLOBALISE_USAGE_LOG_URL`, `PORT`, `MCP_PATH`.
+
+## Usage log
+
+To see what the server is used for and what finds nothing, the hosted server keeps its tool calls,
+without who made them. The portal stores them: the MCP runs on another host than the portal, so
+it can't write to the portal's log folder.
+
+| kept | not kept |
+|---|---|
+| the tool, and its arguments as JSON (cut to 1,000 characters) | IP address (the rate limiter reads it, but it isn't kept), user agent, client name, session |
+| the number of results, for the tools that count (search_documents, count_mentions, analyze_distribution, map_documents, analyze_persons, search_reference_data); `10000` from search_documents means 10,000 or more | the user's prompt: it never reaches this server, the model writes the arguments |
+| whether it failed, how long it took (ms), the server version | |
+| the time in UTC, to the minute | |
+
+- **How.** `src/util/usageLog.ts`. `fetchHandler.ts` reads the tool calls in a request (from a copy),
+  and after the response is on its way, their results. The calls are collected in memory and
+  sent in **one POST a minute** (none when there were none) to `GLOBALISE_USAGE_LOG_URL`. Neither
+  side waits for the other: a call is answered before it is logged, and the portal only adds rows
+  to SQLite, without touching Elasticsearch. On `SIGTERM` (docker stop) the last calls are sent.
+- **When the portal is away**, a batch is tried again the next minute (on a network error, 5xx or
+  429; not on another 4xx). At most 1,000 calls wait; more are dropped, and the number dropped is
+  sent along.
+- **On or off.** On in the container (`NODE_ENV=production`), sent to
+  `${GLOBALISE_PORTAL_BASE}/api/mcp-log` (`https://globalise.nl/api/mcp-log`); off in
+  development, the tests and the stdio server. `GLOBALISE_USAGE_LOG_URL` sets another address, or
+  `off`.
+- **The portal side** (`/api/mcp-log` in globalise-research-portal-experimental) checks each batch,
+  writes it to the database named by `MCP_LOG_DB`, and deletes the entries after twelve months.
+  Its ARCHITECTURE.md ("The MCP log") says how to read it.
 
 ## Data issues found while building this
 

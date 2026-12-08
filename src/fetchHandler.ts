@@ -7,6 +7,7 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { createServer, SERVER_NAME, SERVER_VERSION } from './server.ts';
 import { RateLimiter } from './util/rateLimit.ts';
+import { resultsIn, toolCallsIn, type UsageLog } from './util/usageLog.ts';
 
 export interface McpHandlerOptions {
   /** Path the MCP endpoint is served on. */
@@ -15,6 +16,8 @@ export interface McpHandlerOptions {
   requestsPerMinute?: number;
   /** Header with the client address set by the reverse proxy. */
   clientIpHeader?: string;
+  /** Keeps the tool calls (name, arguments, number of results), without who made them. */
+  usageLog?: UsageLog;
 }
 
 const CORS = {
@@ -28,6 +31,7 @@ export function createMcpFetchHandler(options: McpHandlerOptions = {}) {
   const path = options.path ?? '/mcp';
   const limiter = options.requestsPerMinute === 0 ? null : new RateLimiter(options.requestsPerMinute ?? 60, 60_000);
   const ipHeader = options.clientIpHeader ?? 'x-forwarded-for';
+  const usageLog = options.usageLog;
 
   return async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -54,11 +58,17 @@ export function createMcpFetchHandler(options: McpHandlerOptions = {}) {
       }
     }
 
+    // Read from a copy, so the transport still reads (and judges) the request itself.
+    const calls = usageLog ? toolCallsIn(await request.clone().json().catch(() => undefined)) : undefined;
+    const started = performance.now();
+
     const server = createServer();
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await server.connect(transport);
-      return withCors(await transport.handleRequest(request));
+      const response = await transport.handleRequest(request);
+      if (usageLog && calls?.size) void logCalls(usageLog, calls, response.clone(), performance.now() - started);
+      return withCors(response);
     } catch (error) {
       console.error('MCP request failed', error);
       return withCors(Response.json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null }, { status: 500 }));
@@ -68,6 +78,12 @@ export function createMcpFetchHandler(options: McpHandlerOptions = {}) {
       void server.close();
     }
   };
+}
+
+// After the response is on its way: the user never waits for the log.
+async function logCalls(usageLog: UsageLog, calls: ReturnType<typeof toolCallsIn>, response: Response, ms: number) {
+  const results = resultsIn(await response.json().catch(() => undefined));
+  for (const [id, { tool, args }] of calls) usageLog.record({ tool, args, result: results.get(id), ms });
 }
 
 function withCors(response: Response): Response {
