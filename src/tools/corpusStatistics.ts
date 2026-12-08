@@ -12,7 +12,7 @@ import { config, INDICES, type IndexKey } from '../config.ts';
 import { conceptSchemes } from '../globalise/concepts.ts';
 import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
 import { countEstimate } from '../globalise/mentions.ts';
-import { placeGraph, withPrefLabels } from '../globalise/places.ts';
+import { placeGraph } from '../globalise/places.ts';
 import { ANNOTATION_TYPES } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
@@ -38,14 +38,19 @@ const REFERENCE_INDICES: Array<[string, IndexKey]> = [
   ['organisations', 'organisations'],
   ['polities', 'polities'],
   ['thesaurus_concepts', 'concepts'],
+  ['conversions', 'conversions'],
 ];
 
-/** Persons index: number of person records with … */
+/** person-objects: number of person records with … */
 const PERSON_COUNTS: Record<string, EsQuery> = {
-  with_occupation: { exists: { field: 'occupations' } },
-  with_status: { exists: { field: 'statuses' } },
-  with_identity: { exists: { field: 'identities' } },
-  with_dates: { bool: { should: [{ exists: { field: 'start' } }, { exists: { field: 'end' } }], minimum_should_match: 1 } },
+  with_occupation: { exists: { field: 'personOccupation' } },
+  with_status: { exists: { field: 'personStatus' } },
+  with_identity: { exists: { field: 'personIdentity' } },
+  with_relation: { exists: { field: 'personRelation' } },
+  with_polity: { exists: { field: 'personPolity' } },
+  with_place: { exists: { field: 'place' } },
+  with_place_record: { prefix: { 'place.tree': 'place:' } },
+  with_dates: { bool: { should: [{ exists: { field: 'dateBegin' } }, { exists: { field: 'dateEnd' } }], minimum_should_match: 1 } },
 };
 
 /** Mention-level figures (each tagged span), estimated from a random sample of documents. */
@@ -62,7 +67,6 @@ const NOT_AVAILABLE = [
   'Places mentioned in the text that have no record in the place index: their mentions cannot be ranked or put on a map.',
   'Linked mentions of persons, ships, organisations and polities: these are not linked by id in the text yet (only matched by spelling).',
   'Pages and languages per page: the index holds documents with a scan count, not pages with language.',
-  'Person records over time: the persons index has no dates yet (see persons.with_dates).',
 ];
 
 type Args = { annotation_types?: boolean; estimate_mentions?: boolean; sample_size?: number };
@@ -124,6 +128,10 @@ export function registerCorpusStatistics(server: McpServer) {
       }
       const reference: Record<string, number | null> = {};
       for (const [name] of REFERENCE_INDICES) reference[name] = next();
+      const personsDated = await esSearch('persons', {
+        size: 0,
+        aggs: { first: { min: { field: 'dateBegin', format: 'yyyy' } }, last: { max: { field: 'dateEnd', format: 'yyyy' } } },
+      }).catch(() => null);
       const persons: Record<string, unknown> = {};
       for (const key of personKeys) {
         const n = next();
@@ -145,7 +153,11 @@ export function registerCorpusStatistics(server: McpServer) {
         ...(byType.length ? { documents_per_annotation_type: byType } : {}),
         reference_records: reference,
         concepts_per_vocabulary: schemes.sort((a, b) => b.concepts - a.concepts).map((s) => ({ id: s.id, vocabulary: s.label, concepts: s.concepts })),
-        person_records: persons,
+        person_records: {
+          ...persons,
+          ...(personsDated ? { date_range: [personsDated.aggregations?.first?.value_as_string ?? null, personsDated.aggregations?.last?.value_as_string ?? null] } : {}),
+          note: 'with_place = any place (including GeoNames places of origin); with_place_record = a place with a Globalise place record. Dates are those on the record (birth, death, start and end of a status). Count by occupation, place or decade with analyze_persons.',
+        },
         ...(places ? { place_records: places } : {}),
       };
 
@@ -195,18 +207,18 @@ async function placeFigures() {
   const nodes = [...graph.nodes.values()];
   const indexed = nodes.filter((n) => n.indexed);
   const linked = indexed.filter((n) => n.documents > 0);
-  await withPrefLabels(graph, [...linked].sort((a, b) => b.documents - a.documents).slice(0, 10).map((n) => n.id));
   return {
     records: indexed.length,
     with_coordinates: indexed.filter((n) => n.point).length,
     part_of_another_place: indexed.filter((n) => n.parents.length).length,
     overlapping_another_place: indexed.filter((n) => n.overlaps.length).length,
-    regions_without_own_record: nodes.filter((n) => !n.indexed).length,
+    modern_admin_regions: indexed.filter((n) => n.id.startsWith('NEW_ADMIN_')).length,
+    hierarchy_levels_without_own_record: nodes.filter((n) => !n.indexed).length,
     linked_in_text: linked.length,
     linked_in_text_with_coordinates: linked.filter((n) => n.point).length,
     linked_in_text_part_of_another_place: linked.filter((n) => n.parents.length).length,
     most_mentioned: [...linked].sort((a, b) => b.documents - a.documents).slice(0, 10).map((n) => ({ id: n.id, label: n.label, documents: n.documents })),
-    note: 'linked_in_text = records that at least one text mention is linked to (placeId). Regions without own record (modern administrative regions, NEW_ADMIN_…) are only known as parents.',
+    note: 'linked_in_text = records that at least one text mention is linked to (placeId). Modern administrative regions (NEW_ADMIN_…) are records of their own but are never linked in the text; they are found through the places within them. part_of_another_place is read from the hierarchy paths in the object indices.',
     index_version: graph.indexVersion,
   };
 }

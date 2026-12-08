@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { config } from '../config.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
 import { countBody, countOf, esMsearch } from '../globalise/es.ts';
+import { referenceRecordsAt } from '../globalise/records.ts';
 import { objectCardUrl, uriFor } from '../globalise/ids.ts';
 import {
   anyPlaceClause,
@@ -14,9 +15,7 @@ import {
   placeBrief,
   parsePoint,
   placeGraph,
-  labelsNote,
-  regionWithLabels,
-  withPrefLabels,
+  regionOf,
   resolvePlace,
   type PlaceGraph,
   type PlaceNode,
@@ -74,7 +73,6 @@ export function registerExplorePlaces(server: McpServer) {
       const keep = (n: PlaceNode) => args.include_unlinked || n.documents > 0;
       const out: Record<string, unknown> = {};
       const caveats: string[] = [CAVEATS.referenceData, CAVEATS.regions];
-      let unlabelled = 0;
 
       if (args.place) {
         const resolved = resolvePlace(graph, args.place);
@@ -89,21 +87,25 @@ export function registerExplorePlaces(server: McpServer) {
           ...node.overlaps,
           ...chains.flatMap((c) => c.chain.map((n) => n.id)),
         ].map((id) => graph.nodes.get(id)!).filter(Boolean);
-        unlabelled += await withPrefLabels(graph, [node, ...related, ...resolved.alternatives, ...nearby.slice(0, limit).map((p) => p.node)].map((n) => n.id));
         const labels = await classificationLabels([node, ...related, ...nearby.map((p) => p.node), ...containedNodes.slice(0, limit)]);
 
-        const [anyInside] = await esMsearch([{ index: 'documents', body: countBody(anyPlaceClause(containedNodes.concat(node).filter((n) => n.documents > 0).map((n) => n.id))) }]);
+        const [[anyInside], records] = await Promise.all([
+          esMsearch([{ index: 'documents', body: countBody(anyPlaceClause(containedNodes.concat(node).filter((n) => n.documents > 0).map((n) => n.id))) }]),
+          referenceRecordsAt(node.id).catch(() => null),
+        ]);
         out.place = {
           ...describe(node, labels),
           names: node.names,
-          label_note: node.prefLabelLoaded ? 'label = the preferred label of the place record; names = all recorded spellings' : 'label = first recorded spelling (preferred label not loaded)',
+          label_note: 'label = the preferred label of the place record; names = all recorded spellings',
+          ...(node.country.length ? { modern_country: node.country } : {}),
           resolved_by: resolved.method,
           ...(resolved.alternatives.length ? { other_places_with_this_name: resolved.alternatives.map((n) => describe(n, labels)) } : {}),
           has_own_record: node.indexed,
           ...(node.indexed
             ? { uri: uriFor('place', node.id), object_card_url: objectCardUrl(uriFor('place', node.id)) }
-            : { note: 'Known only as a region that other places are part of (no record of its own in the place index, no coordinates, never linked in the text).' }),
+            : { note: 'Known only as a level in the hierarchy of other places (no record of its own in the place index, no coordinates, never linked in the text).' }),
         };
+        if (records) out.reference_records_here = records;
         out.relations = {
           part_of: node.parents.map((id) => describe(graph.nodes.get(id)!, labels)),
           broader_chains: chains.map((c) => ({
@@ -138,10 +140,9 @@ export function registerExplorePlaces(server: McpServer) {
       }
 
       if (hasRegion(args.region)) {
-        const region = await regionWithLabels(graph, args.region, limit);
+        const region = regionOf(graph, args.region);
         const center = args.region.near ? (parsePoint(args.region.near) ?? resolvePlace(graph, args.region.near).node.point) : null;
         const listed = sortPlaces(region.members.filter(keep), args.sort, center);
-        unlabelled += await withPrefLabels(graph, listed.slice(0, limit).flatMap((n) => [n.id, ...n.parents]));
         const labels = await classificationLabels(listed.slice(0, limit));
         const [any] = await esMsearch([{ index: 'documents', body: countBody(anyPlaceClause(region.linked.map((n) => n.id))) }]);
         out.region = {
@@ -159,10 +160,9 @@ export function registerExplorePlaces(server: McpServer) {
 
       return json({
         ...out,
-        ...labelsNote(unlabelled),
         place_data_explanation: placeDataExplanation(!!(args.region?.bbox || args.region?.near || (args.nearby_km ?? 25) > 0)),
         how_to_read:
-          'documents = documents in the whole corpus whose text links a mention to this place id. Places with 0 documents (for example the GAVOC atlas places and modern administrative regions) are never linked in the text; a region finds documents only through the linked places inside it.',
+          'documents = documents in the whole corpus whose text links a mention to this place id. Places with 0 documents (for example the GAVOC atlas places and modern administrative regions) are never linked in the text; a region finds documents only through the linked places inside it. reference_records_here counts the person, ship, organisation, polity and conversion records whose place field has this place or a place within it (persons: places of birth, death, residence or service; ships: places of building, voyages, ownership); list them with search_reference_data (place=…) or analyze_persons (place=…).',
         provenance: provenance([PLACE_SOURCE, `${config.searchBase}/documents/_search`], caveats, [graph.indexVersion, await indexVersion('documents')]),
       });
     }),

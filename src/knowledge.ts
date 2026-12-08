@@ -51,7 +51,9 @@ The search indices behind this server are work in progress; fields are being add
   spellings matched, mentions per decade normalised by corpus size, and the top documents.
 - corpus_statistics: live overview figures of the whole dataset (documents, scans, reference records,
   tagged and linked annotations), and what cannot be counted yet.
-- search_reference_data: find persons, places, ships, organisations, polities, thesaurus concepts.
+- search_reference_data: find persons, places, ships, organisations, polities, thesaurus concepts
+  and currency/unit conversions, by name and/or by classification, place (records linked to a
+  place or anything within it) and period.
 - explore_places: the geography of the place records: a place's coordinates, what it is part of,
   what it contains, what overlaps it and what lies near it; or every place in a region (a place to
   look inside, a bounding box, or a radius), with document counts.
@@ -62,12 +64,19 @@ The search indices behind this server are work in progress; fields are being add
   (within a place, a bbox, or near a place/point with radius_km); the query language has within:.
 - browse_concepts: the thesaurus as a tree (vocabularies → concepts → narrower concepts), with how
   often each concept is used for persons and documents.
-- analyze_persons: count person records by occupation, status or identity, with filters, drill-down
-  and cross-tabulation (e.g. statuses of persons with a military occupation).
+- analyze_persons: count person records by occupation, status, identity, relation, place or decade,
+  with filters (concepts, places, period, name), drill-down and cross-tabulation (e.g. occupations
+  of persons linked to a region, or a military occupation by decade).
 - get_record: the full reference record (or document metadata) for any Globalise id/URI.
-- get_document: a document's metadata, text (paged), tagged entities and scan list.
-- get_scan: one page: transcription, annotations, IIIF image (optionally the image itself, or a
-  crop around a quoted passage) and a viewer link. Use this to verify claims against the original.
+- get_document: a document's metadata, text (paged), tagged entities and scan list; locate_quote
+  finds a passage and gives a viewer link that opens the document at it; translation="pages" adds
+  the English machine translation of its pages.
+- get_scan: one page: transcription, English machine translation (when there is one), annotations
+  (each with a viewer link that highlights that mention), IIIF image (optionally the image itself,
+  or a crop around a quoted passage) and a viewer link. Use this to verify claims against the
+  original.
+- Every search tool also returns search_on_globalise_nl: the same search as a link to the search
+  page of the portal, to give to the user.
 - globalise_about: this documentation (topics: overview, data_model, limitations, query_syntax, workflow).
 
 ## Documentation for the user
@@ -114,27 +123,38 @@ TEXT ANNOTATIONS (inside annotatedText)
    NOT a person record. Named persons, ships, organisations and polities are NOT linked by id in
    the text yet; they can only be found by matching their recorded spellings.
 
-REFERENCE DATA (each has a persistent URI <data>/<kind>:<id> resolving to JSON-LD)
- - person:Person_…   persons index: names (all spellings), occupations, statuses, identities
-                     (thesaurus ids), relations; record: birth/death, events, sources (often a scan).
- - place:GLOB2_…     places: names, types, coordinates/approximation, part_of, sources.
-                     The place index (place-objects) holds per place: one coordinate point
-                     (geoPoint; no boundaries), types (thesaurus: city, island, kingdom, fort,
-                     region, ...), direct parents (placeHierarchy, "part of") and related places
-                     (place: the parents plus places that OVERLAP it). See PLACES below.
- - group:ORG_…       organisations (e.g. ORG_1 = the VOC), with classifications over time.
- - polity:Polity_…   polities (states, kingdoms), with sources.
- - ship:gzm_ship…    ships, with voyages (voyage:gzm_voyage…), type, ownership.
+REFERENCE DATA (each has a persistent URI <data>/<kind>:<id> resolving to JSON-LD; each kind has
+an object index: person-objects, place-objects, ship-objects, organization-objects, polity-objects,
+thesaurus-objects, conversion-objects)
+ Every object index has per record: label (preferred label), title (all names), dates (dateBegin/
+ dateEnd), place (the places of the record) and its classifications. Places and classifications
+ are stored as PATHS from broad to narrow ("Maluku › Ambon › Hila", "occupations › maritime
+ occupations › ship's officers › steward"), so a search for a place or concept also finds the
+ records at anything below it, and counts can be made at any level of the hierarchy.
+ - person:Person_…   names (all spellings); occupation, status, identity, relation (thesaurus
+                     paths); places of birth, death, residence (often place of origin in Europe,
+                     linked to GeoNames) or service; dates (birth, death, start and end of a status
+                     such as a contract); polity. Record: events, sources (often a scan).
+ - place:GLOB2_…     names, types, coordinates (one point, no boundaries), modern country, and the
+                     places it is related to (falls within, contains, overlaps). See PLACES below.
+ - group:ORG_…       organisations (e.g. ORG_1 = the VOC), with type, place and dates.
+ - polity:Polity_…   polities (states, kingdoms), with type, rulers, dynasties, place and dates.
+ - ship:…_ship…      ships from several sources (gzm_ship…, DAS_ship…, bgb_ship…, …), with type,
+                     owners, voyages (departure and arrival places) and dates.
+ - conversion:CU_…   currency and unit conversions: units, commodities, place and date of a rate.
  - thesaurus:<uuid>  SKOS concepts: occupations, ranks, statuses, identities, document types,
-                     commodities, ...; broader/narrower hierarchy; Dutch + English labels.
+                     commodities, ...; every path from a top concept to the concept (a concept can
+                     be under several broader concepts, and a path can cross vocabularies); Dutch +
+                     English labels.
 
 PLACES: HOW THEY RELATE (explore_places shows all of this for one place or region)
  - part of: Calicut (GLOB2_1010) → Kerala (NEW_ADMIN_1076). Chains can be several levels deep
    (fort → kingdom → kingdom). Only part of the places have a parent; the hierarchy mixes
-   historical units (kingdoms, Company territories) with modern administrative regions.
- - NEW_ADMIN_… are modern administrative regions (Kerala, Tamil Nadu, Maluku, ...). They have no
-   record of their own in the index and no coordinates; they exist as parents, which makes them
-   good regions to search within (region={"within": "NEW_ADMIN_1076"} or within:"Kerala").
+   historical units (kingdoms, Company territories) with modern administrative regions. "Part of"
+   is read from the paths in the object indices.
+ - NEW_ADMIN_… are modern administrative regions (Kerala, Tamil Nadu, Maluku, ...). They have a
+   record with a label but no coordinates and are never linked in the text; they are good regions to
+   search within (region={"within": "NEW_ADMIN_1076"} or within:"Kerala").
  - overlaps: one name, several records for its senses, e.g. Kozhikode the city (GLOB2_1010), the
    kingdom (GLOB2_1010_HUM_1) and the Company settlement (GLOB2_1010_HUM_2). The text nearly
    always links mentions to the base id (no _HUM_/_GEO_ suffix), while the political hierarchy is
@@ -147,11 +167,21 @@ PLACES: HOW THEY RELATE (explore_places shows all of this for one place or regio
    matched as "the text mentions any of these place ids". Coordinates are points, so a box or
    radius includes a kingdom or island only if its single point falls inside.
 
-PORTAL LINKS
- - Viewer:      ${config.portalBase}/hdl:20.500.14722/inventory:<inventory>/<page>?manifest=<manifest uri>&canvas=<canvas uri>
-                (e.g. scan NL-HaNA_1.04.02_1053_0002 → inventory:1053/0002; tools return it as viewer_url).
-                search_documents' viewer_url also carries q, document, documentId and snippet: the
-                viewer then highlights the matched words and opens the scan of the first snippet.
+PORTAL LINKS (tools return them as viewer_url; do not build them yourself)
+ - Scan:        ${config.portalBase}/hdl:20.500.14722/inventory:<inventory>/<page>
+                (e.g. scan NL-HaNA_1.04.02_1053_0002 → inventory:1053/0002).
+                With ?annotation=<annotation id> the viewer highlights that mention on the scan
+                (get_scan gives such a link for every annotation).
+ - Document:    ${config.portalBase}/hdl:20.500.14722/inventory:<inventory>/<first page>-<last page>
+                With ?q=…&snippet=… (search_documents, get_document locate_quote) the viewer
+                highlights the hits of q, finds the snippet in the document's text and opens the
+                scan of the hit in it, which the portal places with its own offset data.
+ - Translation: a scan link with ?view=translation opens the scan with the English machine
+                translation of the page next to it.
+ - Search:      ${config.portalBase}/search?q=<query>[&tab=persons|places|ships|…]. A picked place,
+                person or concept is a pill, written @{field|<kind>:<id>|label} with each part
+                percent-encoded (e.g. @{profession|thesaurus%3Aa9c41960-…|ship%20carpenter}).
+                Every search tool returns its search as search_on_globalise_nl (url, query, markdown).
  - Object card: ${config.portalBase}/object-card/?uri=<record uri>
  (<data> = ${config.dataBase})
 
@@ -268,8 +298,10 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   documents alongside totals. Above a threshold (default 500 documents) mention totals are
   estimates from a random sample, reported with a 95% interval.
 - Document totals above 10,000 are exact only when requested; paging stops at 10,000 hits.
-- Relevance ranking is lexical (BM25), not semantic. There are no English translations; any
-  translation or summary you give is your own and unchecked: say so.
+- Relevance ranking is lexical (BM25), not semantic. The English translations in the records are
+  machine translations by a language model from the machine transcription, unchecked, and cannot be
+  searched yet. Pages without one, and any translation or summary you make yourself, are your own
+  and unchecked: say so.
 - The indices are work in progress and are rebuilt periodically; cite the index version that the
   tools report (e.g. annotated-documents.2026.11.05) together with document/scan ids.
 
@@ -342,6 +374,48 @@ repeat your route through the archives:
    there were and how many you looked at.
  - The index version the tools reported.
  - What you did not search, and searches that might change the answer.
+ - For every search, a link that runs it on the Globalise search page, so the user can open it,
+   check the results themselves and continue from there. The search tools return it as
+   search_on_globalise_nl: put its \`markdown\` in your answer as it is (a link that shows the query
+   as the search bar of the portal does, with a pill for each picked place, person or concept).
+   Do not rewrite or shorten the url: a pill only works with its id. If the tool lists
+   not_in_link or differences, tell the user what the link leaves out or searches differently
+   (a region, for example), so that a different number on the portal does not surprise them.
+`;
+
+const TRANSPARENCY = `## Be open about what is uncertain, unclear or missing
+
+The user must be able to see how far to trust each part of your answer. Always:
+ - Say how certain each finding is, and why: read on the scan and checked; read in the machine
+   transcription only; seen only in a snippet; inferred from counts; or your own interpretation.
+   Use plain words ("I read this on the scan", "the transcription says, I did not check the scan",
+   "this is my reading of an unclear passage").
+ - Say what you could not establish, what is ambiguous (a name that may be several people, a place
+   name with several candidates, an unclear word or number in the transcription, a date that is only
+   a year), and what the tools reported as unresolved, approximate or capped (totals of "10000+",
+   samples, truncated lists, a concept or place that was resolved by guess: check resolved /
+   query_interpretation).
+ - Report contradictions and weak evidence instead of smoothing them over; few hits are weak
+   evidence either way, and a missing hit does not mean that something did not happen.
+ - Say where automatic data shaped the result: HTR, automatic tags and place links, automatically
+   reconstructed documents and dates, compiled reference data, machine translation.
+ - Never present a guess, an interpolation or a reconstruction as a reading of the sources. When the
+   evidence does not support an answer, say so plainly.
+ - Put these points where they apply in the answer, not only in a closing list, and end with the
+   limitations that affect the answer as a whole.
+`;
+
+const TRANSLATIONS = `## English translations
+
+Pages can have an English translation (not every page does; get_scan and get_document say whether one
+exists), made by a language model from the machine transcription
+(get_scan returns it; get_document with translation="pages"). The viewer shows it next to the scan
+(viewer_url with ?view=translation). Use it to read along and to help the user, but:
+ - say that it is a machine translation (and by which model, made_by), not checked by a person;
+ - quote and cite the Dutch transcription, verified on the scan, and give the translation as an aid;
+ - when the translation and the Dutch differ, or a name, number or term looks wrong, follow the Dutch
+   and the scan, and say so;
+ - the translations cannot be searched yet: search in period Dutch.
 `;
 
 const OWN_KNOWLEDGE = `## Your own knowledge: restricted, and always flagged
@@ -377,7 +451,8 @@ export const WORKFLOW = `# Research workflow
 5. Verify every quotation, name and number you report on the scan: get_scan with quote=... returns
    a crop of the passage; give the user the viewer link.
 6. Report with citations: document id, scan id, date, viewer link, the index version. Keep what
-   the sources say apart from your interpretation.
+   the sources say apart from your interpretation, and say how certain each finding is (see "Be open
+   about what is uncertain" below).
 7. Account for your research strategy (see below). When places or regions were involved (place:,
    within:, region, settlement, place ids), explain to the user from place_search_explanation
    which places and which kind of mentions were taken into account, which were not, and the
@@ -388,6 +463,8 @@ export const WORKFLOW = `# Research workflow
    (${page('aiAssistant', 'checking-the-answers')}).
 
 ${RESEARCH_STRATEGY}
+${TRANSPARENCY}
+${TRANSLATIONS}
 ${OWN_KNOWLEDGE}`;
 
 export const TOPICS = {
@@ -410,7 +487,14 @@ links and the index version. When you show or cite a scan, point the user to its
 (viewer_url), which shows the scan with its transcription, annotations and translation; prefer it
 over a bare image or the in-chat scan viewer. In every substantive answer, include a "Research strategy"
 section: the route you took through the archives (which tools, in what order, why) and the exact search
-terms, ids and filters you used, verbatim, including variants and searches that found nothing. Answer from
+terms, ids and filters you used, verbatim, including variants and searches that found nothing, and for
+each search the markdown link from the tool's search_on_globalise_nl, unchanged, so the user can run it
+on globalise.nl (say what not_in_link and differences list). Be open about uncertainty throughout: say
+how certain each finding is and why (checked on the scan, transcription only, snippet, count, your
+interpretation), what is ambiguous, unclear or could not be established, and what tools reported as
+guessed, capped or unresolved; never present a guess as a reading of the sources. English translations
+(get_scan, get_document) are unchecked machine translations by a language model: say so, quote the Dutch,
+and remember they cannot be searched yet. Answer from
 what the tools return, not from your own knowledge: use that only to search well or give minimal context,
 and whenever you do, mark it explicitly as not coming from the archives (e.g. a separate "Not from the
 archives" section); if the archives do not answer the question, say so. Whenever a search involves places or regions, tell the user which places and mentions it took into account and which it did not, and the place-data limitations, from the tool's place_search_explanation. In every substantive answer, state the limitations that apply

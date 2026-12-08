@@ -8,10 +8,14 @@ const envInt = (key: string, fallback: number): number => {
 };
 
 export const config = {
-  /** Elasticsearch proxy with the documents, persons and *-objects indices. */
+  /** Elasticsearch proxy with the documents index and the *-objects indices of the reference data. */
   searchBase: env('GLOBALISE_SEARCH_BASE', 'https://search.globalise.nl'),
-  /** Persistent identifiers of every data object (documents, scans, persons, places, ...). */
-  dataBase: env('GLOBALISE_DATA_BASE', 'https://data.globalise.huygens.knaw.nl/hdl:20.500.14722'),
+  /**
+   * Persistent identifiers of every data object (documents, scans, persons, places, ...). The
+   * records, manifests and annotations use this host in their ids since December 2026; the old
+   * host (data.globalise.huygens.knaw.nl) still answers and is still accepted as input.
+   */
+  dataBase: env('GLOBALISE_DATA_BASE', 'https://id.globalise.nl/hdl:20.500.14722'),
   /** Research portal: scan viewer (/hdl:20.500.14722/inventory:<inv>/<page>) and object cards (/object-card/). */
   portalBase: env('GLOBALISE_PORTAL_BASE', 'https://globalise.nl'),
   /**
@@ -34,14 +38,20 @@ export const config = {
   userAgent: env('GLOBALISE_USER_AGENT', 'globalise-mcp/0.1 (+https://globalise.nl)'),
 } as const;
 
+// The object indices (rebuilt 6-7 December 2026) share one shape: _id is "<kind>:<id>"
+// (place:GLOB2_937, thesaurus:<uuid>), `label` is the preferred label, `title` every name, and
+// each hierarchy field holds ways from broad to narrow ("place:NEW_ADMIN_1161|place:GLOB_479")
+// with a `.tree` subfield that has every start of a way. `persons` (the old index) and
+// `organisation-objects` are deprecated: person-objects and organization-objects replace them.
 export const INDICES = {
   documents: 'documents',
-  persons: 'persons',
+  persons: 'person-objects',
   places: 'place-objects',
-  organisations: 'organisation-objects',
+  organisations: 'organization-objects',
   polities: 'polity-objects',
   ships: 'ship-objects',
   concepts: 'thesaurus-objects',
+  conversions: 'conversion-objects',
 } as const;
 
 export type IndexKey = keyof typeof INDICES;

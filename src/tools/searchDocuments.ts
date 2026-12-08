@@ -5,7 +5,7 @@ import { renderFragment, viewerHitQuery, viewerSnippet, type TextFormat } from '
 import { esSearch } from '../globalise/es.ts';
 import { uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
 import { mentionsForDocuments, topEntries, type MentionTally } from '../globalise/mentions.ts';
-import { labelsNote, placeGraph, placesInDocuments, withPrefLabels, type DocumentPlace, type PlaceGraph } from '../globalise/places.ts';
+import { placeGraph, placesInDocuments, type DocumentPlace, type PlaceGraph } from '../globalise/places.ts';
 import type { Chip } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
@@ -110,7 +110,6 @@ export function registerSearchDocuments(server: McpServer) {
         ? await Promise.all([placesInDocuments(response.hits.hits.map((h) => h._source.id)), placeGraph().catch(() => null)])
         : [new Map<string, DocumentPlace[]>(), null];
       const searched = searchedPlaceIds(built.chips);
-      const unlabelled = graph ? await withPrefLabels(graph, [...docPlaces.values()].flatMap((list) => list.slice(0, placesPer).map((p) => p.id))) : 0;
 
       const results = response.hits.hits.map((hit) => {
         const s = hit._source;
@@ -143,12 +142,12 @@ export function registerSearchDocuments(server: McpServer) {
         page,
         page_size: pageSize,
         has_more: from + results.length < Math.min(total.value, 10_000),
+        search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         ...(countMentions ? { mentions_on_this_page: [...mentions.values()].reduce((s, t) => s + t.total, 0) } : {}),
         results,
         ...(args.geojson && graph ? { geojson: pageGeojson(results, graph) } : {}),
-        ...labelsNote(unlabelled),
         ...(placesPer > 0
           ? {
               places_note:

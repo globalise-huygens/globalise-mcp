@@ -25,6 +25,15 @@ export async function esSearch<S = Record<string, unknown>>(index: IndexKey, bod
   });
 }
 
+/** One search over several indices (e.g. every object index with a `place` field). */
+export async function esSearchIndices<S = Record<string, unknown>>(indices: IndexKey[], body: Record<string, unknown>): Promise<EsResponse<S>> {
+  return fetchJson<EsResponse<S>>(`${config.searchBase}/${indices.map((index) => INDICES[index]).join(',')}/_search`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    contentType: 'application/json',
+  });
+}
+
 export async function esMsearch(searches: Array<{ index: IndexKey; body: Record<string, unknown> }>): Promise<Array<EsResponse | { error: unknown }>> {
   if (!searches.length) return [];
   const ndjson = `${searches.flatMap(({ index, body }) => [JSON.stringify({ index: INDICES[index] }), JSON.stringify(body)]).join('\n')}\n`;
@@ -40,7 +49,7 @@ export const countOf = (response: unknown): number => Number((response as EsResp
 
 export const countBody = (query: EsQuery) => ({ size: 0, track_total_hits: true, query });
 
-/** Titles in the object indices sometimes pack several spellings into one string with "|". */
+/** Titles in the object indices are lists of names; some pack several spellings into one string with "|". */
 export function splitTitles(titles: unknown): string[] {
   const list = Array.isArray(titles) ? titles : titles ? [titles] : [];
   return [...new Set(list.flatMap((title) => String(title).split('|')).map((title) => title.trim()).filter(Boolean))];

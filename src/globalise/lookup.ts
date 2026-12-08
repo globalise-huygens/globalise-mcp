@@ -3,45 +3,42 @@
 
 import type { IndexKey } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
-import { esSearch, splitTitles } from './es.ts';
-import { parseId } from './ids.ts';
+import { esSearch } from './es.ts';
+import { localId, parseId } from './ids.ts';
+import { allNames, displayName, recordKey } from './records.ts';
 import { MAX_SPAN_PLACES, resolveRegion, type RegionSpec } from './places.ts';
 import { type Chip, hasWildcard } from './query.ts';
 
 const labelCache = new LruCache<string | null>(20_000, 6 * 60 * 60_000);
 
-const TITLE_FIELD: Partial<Record<IndexKey, string>> = { persons: 'titles' };
-
-/** Looks up display labels for ids in one index. Unknown ids map to null. */
+/** Looks up display labels (preferred labels; persons: first name) for bare ids in one object index. Unknown ids map to null. */
 export async function labelsFor(index: IndexKey, ids: string[]): Promise<Map<string, string | null>> {
-  const unique = [...new Set(ids.filter(Boolean))];
+  const unique = [...new Set(ids.filter(Boolean).map(localId))];
   const missing = unique.filter((id) => labelCache.get(`${index}:${id}`) === undefined);
-  const field = TITLE_FIELD[index] ?? 'title';
   for (let i = 0; i < missing.length; i += 500) {
     const batch = missing.slice(i, i + 500);
-    const data = await esSearch<Record<string, unknown>>(index, { size: batch.length, _source: [field], query: { ids: { values: batch } } });
-    for (const hit of data.hits.hits) labelCache.set(`${index}:${hit._id}`, splitTitles(hit._source[field])[0] ?? hit._id);
+    const data = await esSearch<Record<string, unknown>>(index, { size: batch.length, _source: ['label', 'title'], query: { ids: { values: batch.map((id) => recordKey(index, id)) } } });
+    for (const hit of data.hits.hits) labelCache.set(`${index}:${localId(hit._id)}`, displayName(index, hit._source, localId(hit._id)));
     for (const id of batch) if (labelCache.get(`${index}:${id}`) === undefined) labelCache.set(`${index}:${id}`, null);
   }
-  return new Map(unique.map((id) => [id, labelCache.get(`${index}:${id}`) ?? null]));
+  return new Map(ids.filter(Boolean).map((id) => [id, labelCache.get(`${index}:${localId(id)}`) ?? null]));
 }
 
-/** All spellings recorded for a named entity, from its search index entry. */
+/** All names recorded for a record (preferred label first), from its object index. */
 export async function variantsFor(index: IndexKey, id: string): Promise<string[]> {
-  const field = TITLE_FIELD[index] ?? 'title';
-  const data = await esSearch<Record<string, unknown>>(index, { size: 1, _source: [field], query: { ids: { values: [id] } } });
+  const data = await esSearch<Record<string, unknown>>(index, { size: 1, _source: ['label', 'title'], query: { ids: { values: [recordKey(index, id)] } } });
   const hit = data.hits.hits[0];
-  return hit ? splitTitles(hit._source[field]) : [];
+  return hit ? allNames(index, hit._source) : [];
 }
 
 /** Finds the thesaurus concept for a typed label (exact label preferred). */
 export async function resolveConcept(value: string): Promise<{ id: string; label: string } | null> {
-  const data = await esSearch<{ title: unknown }>('concepts', { size: 30, _source: ['title'], query: { match_phrase: { title: value } } });
+  const data = await esSearch<{ title: unknown; label?: unknown }>('concepts', { size: 30, _source: ['title', 'label'], query: { match_phrase: { title: value } } });
   const key = value.trim().toLowerCase();
   const hits = data.hits.hits;
-  const exact = hits.find((hit) => splitTitles(hit._source.title).some((t) => t.toLowerCase() === key));
+  const exact = hits.find((hit) => allNames('concepts', hit._source).some((t) => t.toLowerCase() === key));
   const best = exact ?? hits[0];
-  return best ? { id: best._id, label: splitTitles(best._source.title)[0] ?? best._id } : null;
+  return best ? { id: localId(best._id), label: displayName('concepts', best._source, localId(best._id)) } : null;
 }
 
 const NAMED_INDEX: Partial<Record<Chip['fieldKey'], IndexKey>> = {

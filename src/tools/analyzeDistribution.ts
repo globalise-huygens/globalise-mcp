@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
-import { hasRegion, placeCountsInResult, placeGraph, regionOf, withPrefLabels, type PlaceNode } from '../globalise/places.ts';
+import { hasRegion, placeCountsInResult, placeGraph, regionOf, type PlaceNode } from '../globalise/places.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
@@ -137,6 +137,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         matching_documents: matched,
         corpus_documents: corpusTotal,
         share_of_corpus: `${rate(matched, corpusTotal)} per 1000`,
+        search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         distributions: out,
@@ -171,7 +172,6 @@ async function placeDistribution(query: Record<string, unknown>, args: Args, top
   const candidates: PlaceNode[] = hasRegion(args.region) ? regionOf(graph, args.region).linked : [...graph.nodes.values()].filter((n) => n.documents > 0);
   const counts = await placeCountsInResult(query, candidates);
   const topEntries = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, top);
-  await withPrefLabels(graph, topEntries.flatMap(([id]) => [id, ...(graph.nodes.get(id)?.parents ?? [])]));
   return topEntries
     .map(([id, count]) => {
       const node = graph.nodes.get(id)!;

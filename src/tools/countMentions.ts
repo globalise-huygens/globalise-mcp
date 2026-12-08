@@ -69,6 +69,7 @@ export function registerCountMentions(server: McpServer) {
           .map((d) => ({ document_id: d.identifier, title: d.title, date: d.startDate, settlement: d.settlement ?? null, mentions: d.mentions, viewer_url: viewerUrlForDocument(d.identifier) })),
         ...(exact ? {} : { breakdowns_note: 'by_query_term, spellings_found and top_documents are based on the sample.' }),
         what_counts: WHAT_COUNTS,
+        search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         provenance: provenance(

@@ -11,9 +11,7 @@ import {
   PLACE_SOURCE,
   placeCountsInResult,
   placeGraph,
-  labelsNote,
   regionOf,
-  withPrefLabels,
   resolvePlace,
   type PlaceGraph,
   type PlaceNode,
@@ -71,8 +69,6 @@ export function registerMapDocuments(server: McpServer) {
       const maxPlaces = args.max_places ?? 300;
       const placed = rows.filter((r) => r.node.point);
       const unplaced = rows.filter((r) => !r.node.point);
-      const shown = [...placed.slice(0, maxPlaces), ...unplaced.slice(0, 15)].map((r) => r.node);
-      const unlabelled = await withPrefLabels(graph, shown.flatMap((n) => [n.id, ...n.parents]));
       const filters = Object.fromEntries(FILTER_KEYS.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
 
       return json({
@@ -85,8 +81,8 @@ export function registerMapDocuments(server: McpServer) {
         places: placed.slice(0, maxPlaces).map(describe),
         places_without_coordinates: { total: unplaced.length, top: unplaced.slice(0, 15).map(describe) },
         region_outline: outline(graph, args.region),
-        ...labelsNote(unlabelled),
         filters,
+        search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         place_data_explanation: placeDataExplanation(true),

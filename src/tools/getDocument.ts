@@ -4,10 +4,11 @@ import { config } from '../config.ts';
 import { parseAnnotated, plainText, renderSegments, summariseEntities, type TextFormat } from '../globalise/annotatedText.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentScanIds, parseId, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
-import { placeGraph, withPrefLabels } from '../globalise/places.ts';
+import { placeGraph } from '../globalise/places.ts';
 import { labelsFor } from '../globalise/lookup.ts';
-import { locateQuote, scanTranscription } from '../globalise/scan.ts';
+import { locateInText, locateQuote, scanTranscription } from '../globalise/scan.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
+import { documentTranslations, TRANSLATION_NOTE, type PageTranslation } from '../globalise/translations.ts';
 import { CAVEATS, json, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = {
@@ -16,6 +17,8 @@ type Args = {
   offset?: number;
   max_chars?: number;
   locate_quote?: string;
+  translation?: 'none' | 'pages';
+  translation_from_scan?: number;
 };
 
 const MAX_LOCATE_SCANS = 60;
@@ -26,13 +29,15 @@ export function registerGetDocument(server: McpServer) {
     {
       title: 'Read a VOC document',
       description:
-        'Returns one document: metadata (title, date, place of writing, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of tagged places, roles and annotation types, and its scans with viewer links. With locate_quote, finds which scan(s) contain a passage, so it can be checked with get_scan.',
+        'Returns one document: metadata (title, date, place of writing, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of tagged places, roles and annotation types, and its scans with viewer links, and the English machine translation of its pages (translation=pages). With locate_quote, finds the passage in the text and the scan(s) it is on, so it can be checked with get_scan, and gives a viewer link that opens the document at that passage with it highlighted.',
       inputSchema: {
         document_id: z.string().describe('Document id (e.g. NL-HaNA_1.04.02_1968_0347-0350) or its URI.'),
         text_format: z.enum(['plain', 'inline', 'none']).default('plain'),
         offset: z.number().int().min(0).default(0).describe('Character offset into the text, for paging long documents.'),
         max_chars: z.number().int().min(500).max(40_000).default(12_000),
         locate_quote: z.string().max(500).optional().describe('A passage (a few words is enough) to find among the document\'s scans.'),
+        translation: z.enum(['none', 'pages']).default('none').describe('pages: include the English machine translation of each page (up to max_chars). Without it, only how many pages have one.'),
+        translation_from_scan: z.number().int().min(1).default(1).describe('With translation=pages: the position of the first scan to return (1 = the first scan of the document), for paging.'),
       },
       annotations: { ...READ_ONLY, title: 'Get document' },
     },
@@ -40,7 +45,7 @@ export function registerGetDocument(server: McpServer) {
       const parsed = parseId(args.document_id);
       if (!parsed || parsed.kind !== 'document') throw new Error(`Not a document id: ${args.document_id} (expected e.g. NL-HaNA_1.04.02_1968_0347-0350)`);
 
-      const data = await esSearch<Record<string, any>>('documents', { size: 1, query: { term: { id: parsed.uri } } });
+      const data = await esSearch<Record<string, any>>('documents', { size: 1, query: { term: { identifier: parsed.id } } });
       const hit = data.hits.hits[0];
       if (!hit) throw new Error(`Document ${parsed.id} is not in the documents index (it may have been re-segmented; try search_documents with inventory:${parsed.id.split('_')[2]}).`);
       const s = hit._source;
@@ -59,7 +64,8 @@ export function registerGetDocument(server: McpServer) {
       ]);
 
       const scanIds = documentScanIds(parsed.id);
-      const located = args.locate_quote ? await locate(scanIds, args.locate_quote) : undefined;
+      const translations = await documentTranslations(parsed.id).then((pages) => pages, (error: unknown) => String(error instanceof Error ? error.message : error));
+      const located = args.locate_quote ? await locate(parsed.id, scanIds, args.locate_quote, plainText(segments)) : undefined;
 
       return json({
         document_id: parsed.id,
@@ -82,6 +88,7 @@ export function registerGetDocument(server: McpServer) {
                 has_more: offset + text.length < full.length,
                 content: text,
               },
+        translation: translationPart(translations, scanIds, args.translation ?? 'none', args.translation_from_scan ?? 1, maxChars),
         tagged_entities: {
           places: entities.places.map((p) => ({ ...p, label: placeLabels.get(p.placeId) ?? null })),
           roles: entities.roles.map((r) => ({ ...r, label: roleLabels.get(r.conceptId) ?? null })),
@@ -93,15 +100,49 @@ export function registerGetDocument(server: McpServer) {
           items: scanIds.slice(0, 50).map((id) => ({ scan_id: id, viewer_url: viewerUrlForScan(id) })),
           ...(scanIds.length > 50 ? { note: `${scanIds.length - 50} more scans follow the same numbering.` } : {}),
         },
-        provenance: provenance([`${config.searchBase}/documents/_search`, uriFor('document', parsed.id)], [CAVEATS.htr, CAVEATS.annotations, CAVEATS.documents, CAVEATS.verify], [hit._index]),
+        provenance: provenance([`${config.searchBase}/documents/_search`, uriFor('document', parsed.id)], [CAVEATS.translation, CAVEATS.htr, CAVEATS.annotations, CAVEATS.documents, CAVEATS.verify], [hit._index]),
       });
     }),
   );
 }
 
-/** Looks for a passage page by page; stops at the first good match. */
-async function locate(scanIds: string[], quote: string) {
-  const candidates = scanIds.slice(0, MAX_LOCATE_SCANS);
+/** How much of the document is translated and, when asked, the translations of its pages up to a budget of characters. */
+function translationPart(translations: PageTranslation[] | string, scanIds: string[], mode: 'none' | 'pages', fromScan: number, maxChars: number) {
+  if (typeof translations === 'string') return { available: null, note: `The record of the document could not be read, so it is unknown whether it has a translation (${translations}).` };
+  if (!translations.length) return { available: false, note: 'No page of this document has an English translation in its record.' };
+  const base = {
+    available: true,
+    pages_translated: translations.length,
+    scans_in_document: scanIds.length,
+    made_by: [...new Set(translations.map((t) => t.made_by).filter(Boolean))],
+    viewer_url: translations[0].viewer_url,
+    note: TRANSLATION_NOTE,
+  };
+  if (mode === 'none') return { ...base, how_to_read: 'Ask again with translation="pages" for the text, or get_scan for one page; viewer_url opens the scan with the translation next to it.' };
+  const position = (scanId: string) => scanIds.indexOf(scanId) + 1;
+  const wanted = translations.filter((t) => position(t.scan_id) >= fromScan);
+  const pages: Array<Record<string, unknown>> = [];
+  let used = 0;
+  for (const page of wanted) {
+    if (pages.length && used + page.text.length > maxChars) break;
+    pages.push({ scan_id: page.scan_id, position_in_document: position(page.scan_id) || null, text: page.text, viewer_url: page.viewer_url });
+    used += page.text.length;
+  }
+  const next = wanted[pages.length];
+  return { ...base, pages, ...(next ? { has_more: true, next_translation_from_scan: position(next.scan_id) } : { has_more: false }) };
+}
+
+/**
+ * Finds a passage: first in the text of the document (where it is, which gives the scan it is most
+ * likely on, and an exact snippet for the viewer), then on the scans themselves, word by word,
+ * starting at that scan and moving outwards. The portal places a passage on its scan with an offset
+ * database that this server does not have; the viewer link lets the portal do that itself.
+ */
+async function locate(documentId: string, scanIds: string[], quote: string, text: string) {
+  const inText = locateInText(text, quote);
+  const estimate = inText && text.length ? Math.min(scanIds.length - 1, Math.floor((inText.start / text.length) * scanIds.length)) : 0;
+  const order = scanIds.map((id, i) => ({ id, i })).sort((a, b) => Math.abs(a.i - estimate) - Math.abs(b.i - estimate) || a.i - b.i);
+  const candidates = order.slice(0, MAX_LOCATE_SCANS).map((c) => c.id);
   const matches: Array<{ scan_id: string; matched_words: number; quote_words: number; matched_text: string; viewer_url: string | null }> = [];
   // Small batches keep upstream load modest while still being reasonably quick.
   for (let i = 0; i < candidates.length; i += 6) {
@@ -114,19 +155,55 @@ async function locate(scanIds: string[], quote: string) {
     }
     if (matches.some((m) => m.matched_words === m.quote_words)) break;
   }
-  matches.sort((a, b) => b.matched_words - a.matched_words);
+  matches.sort((a, b) => b.matched_words - a.matched_words || scanIds.indexOf(a.scan_id) - scanIds.indexOf(b.scan_id));
+
+  let inDocument: Record<string, unknown> = { found: false, note: 'Not found in the text of the document as the index has it (it may be worded or transcribed differently).' };
+  if (inText) {
+    const matched = text.slice(inText.start, inText.end);
+    // The viewer highlights every hit of q in the document and opens the one inside the snippet.
+    const word = [...matched.matchAll(/\p{L}+/gu)].map((m) => m[0]).sort((a, b) => b.length - a.length)[0];
+    const snippet = uniqueSnippet(text, inText.start, inText.end);
+    inDocument = {
+      found: true,
+      matched_words: inText.matchedWords,
+      quote_words: inText.quoteWords,
+      text: matched,
+      character_offset: inText.start,
+      ...(word ? { viewer_url: viewerUrlForDocument(documentId, { q: `"${word}"`, snippet }) } : {}),
+      note: 'viewer_url opens the document in the Globalise viewer on the scan of this passage, with the passage marked (the portal places it on its scan); give it to the user.',
+    };
+  }
   return {
     quote,
-    searched_scans: Math.min(candidates.length, scanIds.length),
-    ...(scanIds.length > MAX_LOCATE_SCANS ? { note: `Only the first ${MAX_LOCATE_SCANS} of ${scanIds.length} scans were searched.` } : {}),
+    in_document_text: inDocument,
+    searched_scans: candidates.length,
+    search_order: inText ? `outwards from scan ${estimate + 1} of ${scanIds.length}, where the passage is by its place in the text` : 'from the first scan',
+    ...(scanIds.length > MAX_LOCATE_SCANS ? { note: `Only ${MAX_LOCATE_SCANS} of ${scanIds.length} scans were searched.` } : {}),
     matches: matches.slice(0, 5),
   };
 }
 
-/** Preferred labels of places (the index lists spellings alphabetically, so its first title is not the name). */
+/**
+ * The text around a passage, widened by whole words until it occurs once in the document and is at
+ * least 40 characters: the viewer finds a snippet with indexOf, so a short or repeated one would
+ * open another place.
+ */
+export function uniqueSnippet(text: string, start: number, end: number, maxLength = 300): string {
+  let from = start;
+  let to = end;
+  const unique = () => text.indexOf(text.slice(from, to)) === text.lastIndexOf(text.slice(from, to));
+  while ((to - from < 40 || !unique()) && to - from < maxLength && (from > 0 || to < text.length)) {
+    const before = text.slice(0, from).search(/\S+\s*$/);
+    const after = /^\s*\S+/.exec(text.slice(to));
+    if (from > 0) from = before < 0 ? 0 : before;
+    if (after) to += after[0].length;
+  }
+  return text.slice(from, to).trim();
+}
+
+/** Preferred labels of places, from the place graph (or the index when the graph is not available). */
 async function preferredPlaceLabels(ids: string[]): Promise<Map<string, string | null>> {
   const graph = await placeGraph().catch(() => null);
   if (!graph) return labelsFor('places', ids);
-  await withPrefLabels(graph, ids);
   return new Map(ids.map((id) => [id, graph.nodes.get(id)?.label ?? null]));
 }

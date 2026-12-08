@@ -2,24 +2,32 @@
 // place-objects index, held in memory as one graph (the index is small: a few thousand records).
 //
 //   place-objects fields used here
+//     label               the preferred label
+//     title               every recorded spelling (alphabetical; empty for the modern regions)
 //     geoPoint            one point per place (no boundaries)
-//     placeHierarchy      direct parents ("part of"), e.g. Calicut → Kerala
-//     place               every related place: the parents plus places that overlap this one
-//                         (same name, other sense: the city, the kingdom and the Company settlement
-//                         of Kozhikode are three records that overlap)
-//     placeClassification thesaurus concepts (city, island, kingdom, fort, region, ...)
+//     place               every place this one has a topographical relation with (falls within,
+//                         contains, overlaps), each written as the way to that place, from broad to
+//                         narrow: "place:NEW_ADMIN_1042|place:GLOB_757". A way is the hierarchy of
+//                         the place it ends at, so consecutive levels are "part of" edges.
+//     placeClassification ways to thesaurus concepts (city, island, kingdom, fort, region, ...)
+//     placeCountry        modern country
 //
-// Some parents have no record in the index (modern administrative regions, NEW_ADMIN_…, and a
-// few others); they are only known by their linked-data label. The text links mentions to place
-// ids (placeId:<id>), but only to some kinds of record: regions are matched by expanding them to
-// the ids of the places they contain and keeping those that occur in the text.
+// The other object indices (persons, ships, ...) have such ways too; they add the edges of places
+// that no place record relates to. What a place is part of is the level above it in the ways that
+// end at it (as findParents.ts of the portal does). A related place that is neither above nor below
+// it is an overlapping place (the city, the kingdom and the Company settlement of Kozhikode are
+// three records that overlap). The modern administrative regions (NEW_ADMIN_…) have records of
+// their own since 6 December 2026, with a label but no title; a few levels still have no record.
+//
+// The text links mentions to place ids (placeId:<id>), but only to some kinds of record: regions
+// are matched by expanding them to the ids of the places they contain and keeping those that
+// occur in the text.
 
 import { config } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
 import { fetchJson } from '../util/http.ts';
-import { Semaphore } from '../util/semaphore.ts';
-import { esSearch, splitTitles } from './es.ts';
-import { parseId, uriFor } from './ids.ts';
+import { esSearch, esSearchIndices, splitTitles } from './es.ts';
+import { localId, parseId, uriFor, wayLeaves } from './ids.ts';
 
 export interface GeoPoint {
   lat: number;
@@ -28,25 +36,22 @@ export interface GeoPoint {
 
 export interface PlaceNode {
   id: string;
-  /** All recorded spellings (the index sorts them alphabetically: the first is not the preferred one). */
+  /** Preferred label first, then the other recorded spellings. */
   names: string[];
-  /**
-   * Display label: the preferred label (_label of the linked-data record) once loaded with
-   * withPrefLabels, until then the first recorded spelling. See prefLabelLoaded.
-   */
+  /** The preferred label (the index's `label`). */
   label: string;
-  /** Whether label is the record's preferred label. */
-  prefLabelLoaded: boolean;
   point: GeoPoint | null;
-  /** Thesaurus concept ids (city, island, kingdom, ...). */
+  /** Thesaurus concept ids (city, island, kingdom, ...): the concepts the place is classified as. */
   classifications: string[];
+  /** Modern country, when known. */
+  country: string[];
   /** Direct "part of" parents. */
   parents: string[];
   /** Direct children: places recorded as part of this one. */
   children: string[];
   /** Places that overlap this one (other senses of the same name, both directions). */
   overlaps: string[];
-  /** Whether the place has its own record in place-objects (false: only known as a parent). */
+  /** Whether the place has its own record in place-objects (false: only known as a level of a way). */
   indexed: boolean;
   /** Documents whose text links a mention to this place id. */
   documents: number;
@@ -59,58 +64,77 @@ export interface PlaceGraph {
 }
 
 export interface PlaceSource {
+  label?: unknown;
   title?: unknown;
   place?: string[];
-  placeHierarchy?: string[];
   geoPoint?: { lat: number; lon: number } | null;
   placeClassification?: string[];
+  placeCountry?: string[];
 }
 
-/** place:<id> at the end of a URI (id.globalise.nl or data.globalise…), or the input unchanged. */
-export const placeIdOf = (uri: string): string => /place:([^/#?]+)$/.exec(uri)?.[1] ?? uri;
+/** The bare place id of a URI (id.globalise.nl or data.globalise…), an index key (place:GLOB_1) or a bare id. */
+export const placeIdOf = (value: string): string => localId(/place:([^/#?|]+)$/.exec(value)?.[0] ?? value);
 
-const conceptIdOf = (uri: string): string => /thesaurus:([^/#?]+)$/.exec(uri)?.[1] ?? uri;
-
-/** Builds the graph from index records. Pure: labels of unindexed parents and counts are passed in. */
+/**
+ * Builds the graph from index records (ids bare or as index keys). Pure: the ways of the other
+ * indices, the labels of levels without a record and the document counts are passed in.
+ */
 export function buildPlaceGraph(
   records: Array<{ id: string; source: PlaceSource }>,
-  options: { labels?: Map<string, string>; documents?: Map<string, number>; indexVersion?: string } = {},
+  options: { ways?: string[]; labels?: Map<string, string>; documents?: Map<string, number>; indexVersion?: string } = {},
 ): PlaceGraph {
   const nodes = new Map<string, PlaceNode>();
+  // Some ways write an id in small letters (place:glob_77 for GLOB_77): read them as the record.
+  const recordIds = new Map(records.map((r) => [placeIdOf(r.id).toUpperCase(), placeIdOf(r.id)]));
+  const canon = (value: string) => {
+    const id = placeIdOf(value.trim());
+    return recordIds.get(id.toUpperCase()) ?? id;
+  };
   const node = (id: string): PlaceNode => {
     let n = nodes.get(id);
     if (!n) {
       const label = options.labels?.get(id) ?? id;
-      n = { id, names: [label], label, prefLabelLoaded: options.labels?.has(id) ?? false, point: null, classifications: [], parents: [], children: [], overlaps: [], indexed: false, documents: 0 };
+      n = { id, names: [label], label, point: null, classifications: [], country: [], parents: [], children: [], overlaps: [], indexed: false, documents: 0 };
       nodes.set(id, n);
     }
     return n;
   };
+  const addOnce = (list: string[], value: string) => {
+    if (!list.includes(value)) list.push(value);
+  };
 
-  for (const { id, source } of records) {
-    const n = node(id);
+  for (const { id: rawId, source } of records) {
+    const n = node(placeIdOf(rawId));
     const names = splitTitles(source.title);
+    const label = typeof source.label === 'string' && source.label.trim() ? source.label.trim() : names[0] ?? n.id;
     n.indexed = true;
-    n.names = names.length ? names : [id];
-    n.label = n.names[0];
-    n.prefLabelLoaded = false;
+    n.label = label;
+    n.names = [label, ...names.filter((name) => name !== label)];
     const point = source.geoPoint;
     n.point = point && Number.isFinite(point.lat) && Number.isFinite(point.lon) ? { lat: point.lat, lon: point.lon } : null;
-    n.classifications = (source.placeClassification ?? []).map(conceptIdOf);
-    n.parents = [...new Set((source.placeHierarchy ?? []).map(placeIdOf))].filter((p) => p !== id);
+    n.classifications = wayLeaves(source.placeClassification);
+    n.country = (source.placeCountry ?? []).filter(Boolean);
   }
 
-  for (const { id, source } of records) {
-    const n = nodes.get(id)!;
-    for (const parent of n.parents) {
-      const p = node(parent);
-      if (!p.children.includes(id)) p.children.push(id);
+  // Every way is a chain of "part of" edges.
+  for (const way of [...records.flatMap((r) => r.source.place ?? []), ...(options.ways ?? [])]) {
+    const levels = way.split('|').filter(Boolean).map(canon);
+    for (let i = 1; i < levels.length; i += 1) {
+      const [parent, child] = [levels[i - 1], levels[i]];
+      if (parent === child) continue;
+      addOnce(node(child).parents, parent);
+      addOnce(node(parent).children, child);
     }
-    for (const related of (source.place ?? []).map(placeIdOf)) {
-      if (related === id || n.parents.includes(related)) continue;
-      const r = node(related);
-      if (!n.overlaps.includes(related)) n.overlaps.push(related);
-      if (!r.overlaps.includes(id) && !r.parents.includes(id)) r.overlaps.push(id);
+  }
+
+  // A related place that is neither above nor below a place overlaps it.
+  for (const { id: rawId, source } of records) {
+    const id = placeIdOf(rawId);
+    const n = nodes.get(id)!;
+    for (const related of wayLeaves(source.place).map(canon)) {
+      if (related === id || n.parents.includes(related) || n.children.includes(related)) continue;
+      addOnce(n.overlaps, related);
+      addOnce(node(related).overlaps, id);
     }
   }
 
@@ -130,6 +154,9 @@ export function placeGraph(): Promise<PlaceGraph> {
   return graphCache.getOrCompute('graph', loadPlaceGraph);
 }
 
+/** Object indices other than place-objects whose `place` field holds ways to places. */
+const OTHER_PLACE_INDICES = ['persons', 'ships', 'organisations', 'polities', 'conversions'] as const;
+
 async function loadPlaceGraph(): Promise<PlaceGraph> {
   const records: Array<{ id: string; source: PlaceSource }> = [];
   let indexVersion = 'place-objects';
@@ -137,21 +164,29 @@ async function loadPlaceGraph(): Promise<PlaceGraph> {
   for (let page = 0; page < 20; page += 1) {
     const data = await esSearch<PlaceSource>('places', {
       size: 5000,
-      _source: ['title', 'place', 'placeHierarchy', 'geoPoint', 'placeClassification'],
+      _source: ['label', 'title', 'place', 'geoPoint', 'placeClassification', 'placeCountry'],
       query: { match_all: {} },
       sort: [{ id: 'asc' }],
       ...(after ? { search_after: after } : {}),
     });
     const hits = data.hits.hits;
     if (hits[0]) indexVersion = hits[0]._index;
-    for (const hit of hits) records.push({ id: hit._id, source: hit._source });
+    for (const hit of hits) records.push({ id: placeIdOf(hit._id), source: hit._source });
     if (hits.length < 5000) break;
     after = (hits.at(-1) as unknown as { sort: unknown[] }).sort;
   }
 
-  // Parents without a record of their own: take their label from the linked-data record.
-  const known = new Set(records.map((r) => r.id));
-  const unindexed = [...new Set(records.flatMap((r) => (r.source.placeHierarchy ?? []).concat(r.source.place ?? []).map(placeIdOf)))].filter((id) => !known.has(id));
+  // The ways of more than one level in the other indices: every start of a way is a value of `.tree`.
+  const others = await esSearchIndices([...OTHER_PLACE_INDICES], {
+    size: 0,
+    aggs: { ways: { terms: { field: 'place.tree', include: '.*[|].*', size: 20_000 } } },
+  }).catch(() => null);
+  const ways: string[] = (others?.aggregations?.ways?.buckets ?? []).map((b: { key: string }) => b.key);
+
+  // Levels without a record of their own: take their label from the linked-data record.
+  const known = new Set(records.map((r) => r.id.toUpperCase()));
+  const levels = [...new Set([...records.flatMap((r) => r.source.place ?? []), ...ways].flatMap((w) => w.split('|')).map(placeIdOf))];
+  const unindexed = levels.filter((id) => id && !known.has(id.toUpperCase()) && parseId(id)?.kind === 'place').slice(0, 300);
   const labels = new Map<string, string>();
   await Promise.all(
     unindexed.map(async (id) => {
@@ -165,10 +200,7 @@ async function loadPlaceGraph(): Promise<PlaceGraph> {
   );
 
   const documents = await documentCounts(records.map((r) => r.id));
-  const graph = buildPlaceGraph(records, { labels, documents, indexVersion });
-  // Preferred labels fetched before a reload are still valid.
-  for (const node of graph.nodes.values()) applyPrefLabel(node, prefLabels.get(node.id));
-  return graph;
+  return buildPlaceGraph(records, { ways, labels, documents, indexVersion });
 }
 
 /** Documents linking each id, in batches of one filters aggregation each. */
@@ -204,66 +236,14 @@ export function anyPlaceSpan(ids: string[]): Record<string, unknown> | null {
 /** Largest region that may be used inside a proximity group (one span clause per place). */
 export const MAX_SPAN_PLACES = 1000;
 
-// --- Preferred labels (interim) -----------------------------------------------------------
-//
-// INTERIM: place-objects has no preferred-label field; its `title` holds every spelling in
-// alphabetical order (GLOB_806: Calamba, Colombe, Colombo, …). The preferred label is the
-// _label of the linked-data record, fetched here on demand for the places a tool is about to
-// show, and cached. Remove this once the index carries the preferred label.
-
-const prefLabels = new LruCache<string>(20_000, 24 * 60 * 60_000);
-/** At most this many label requests at once, so label loading never takes all upstream slots. */
-const labelSlots = new Semaphore(4);
-const inFlight = new Map<string, Promise<void>>();
-
-function applyPrefLabel(node: PlaceNode, label: string | undefined) {
-  if (!label) return;
-  node.label = label;
-  node.prefLabelLoaded = true;
-  if (!node.names.includes(label)) node.names = [label, ...node.names];
-}
-
-function loadPrefLabel(graph: PlaceGraph, id: string): Promise<void> {
-  let promise = inFlight.get(id);
-  if (!promise) {
-    promise = labelSlots
-      .run(() => fetchJson<{ _label?: unknown }>(uriFor('place', id), { noCache: true }))
-      .then((record) => {
-        if (typeof record._label === 'string' && record._label.trim()) {
-          prefLabels.set(id, record._label.trim());
-          applyPrefLabel(graph.nodes.get(id)!, record._label.trim());
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => inFlight.delete(id));
-    inFlight.set(id, promise);
-  }
-  return promise;
-}
+/** Name and id of a place, for tool output. */
+export const placeName = (graph: PlaceGraph, id: string): string => `${graph.nodes.get(id)?.label ?? id} (${id})`;
 
 /**
- * Makes sure the given places show their preferred label. Waits at most budgetMs; places still
- * loading then keep their first spelling for this answer (and get the label for the next one).
- * Returns the number of places that are still without a preferred label.
+ * The records in another object index linked to a place or to any place within it: their `place`
+ * field has the place at some level of a way (match_phrase finds the whole key as consecutive tokens).
  */
-export async function withPrefLabels(graph: PlaceGraph, ids: Iterable<string | null | undefined>, budgetMs = 10_000): Promise<number> {
-  const nodes = [...new Set(ids)].map((id) => (id ? graph.nodes.get(id) : undefined)).filter((n): n is PlaceNode => !!n && !n.prefLabelLoaded);
-  for (const node of nodes) applyPrefLabel(node, prefLabels.get(node.id));
-  const missing = nodes.filter((n) => !n.prefLabelLoaded && n.indexed);
-  if (missing.length) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      Promise.all(missing.map((n) => loadPrefLabel(graph, n.id))),
-      new Promise((resolve) => (timer = setTimeout(resolve, budgetMs))),
-    ]);
-    clearTimeout(timer);
-  }
-  return missing.filter((n) => !n.prefLabelLoaded).length;
-}
-
-/** Note for tool output when some labels are not preferred labels yet. */
-export const labelsNote = (missing: number): Record<string, string> =>
-  missing ? { labels_note: `${missing} place(s) are shown with their alphabetically first recorded spelling, because their preferred label could not be loaded in time; ask again to get it.` } : {};
+export const recordsAtPlaceClause = (id: string, field = 'place') => ({ match_phrase: { [field]: `place:${id}` } });
 
 // --- Geometry -----------------------------------------------------------------------------
 
@@ -503,25 +483,7 @@ export function regionOf(graph: PlaceGraph, spec: RegionSpec): ResolvedRegion {
 
 export async function resolveRegion(spec: RegionSpec): Promise<ResolvedRegion & { graph: PlaceGraph }> {
   const graph = await placeGraph();
-  return { ...(await regionWithLabels(graph, spec)), graph };
-}
-
-/** regionOf, with preferred labels for the places its descriptions name (the centre, the most mentioned, overlaps). */
-export async function regionWithLabels(graph: PlaceGraph, spec: RegionSpec, alsoLabel = 0): Promise<ResolvedRegion> {
-  const first = regionOf(graph, spec);
-  const named = new Set<string>();
-  for (const value of [spec.within, spec.near]) {
-    if (!value || parsePoint(value)) continue;
-    try {
-      named.add(resolvePlace(graph, value).node.id);
-    } catch {
-      // regionOf has already reported it
-    }
-  }
-  for (const n of first.linked.slice(0, Math.max(15, alsoLabel))) named.add(n.id);
-  for (const node of first.members) if (node.overlaps.length || node.children.length) named.add(node.id);
-  await withPrefLabels(graph, [...named].slice(0, 300));
-  return regionOf(graph, spec);
+  return { ...regionOf(graph, spec), graph };
 }
 
 /** Compact description of a place for tool output. */

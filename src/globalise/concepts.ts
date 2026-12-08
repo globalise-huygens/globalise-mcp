@@ -1,13 +1,18 @@
-// Thesaurus concepts: labels, hierarchy and schemes. The search index lists a concept's labels in no
-// particular order (soldaat shows up as "Dashi") and has no broader/narrower links, so labels and the
-// hierarchy come from the concept's JSON-LD record; scheme membership comes from the index facets.
+// Thesaurus concepts: labels, hierarchy and schemes. thesaurus-objects has per concept its preferred
+// label (`label`: English, else Dutch), every label (`title`), the schemes it is in (`conceptScheme`)
+// and every way to it from a top concept (`conceptPath`, "thesaurus:top|…|thesaurus:<id>"). A
+// concept can be on several ways (steward's mate is below steward and below mate) and in several
+// schemes, and a way often runs through the top concept of another scheme, so schemes and ways
+// are two views, not one tree (DECISIONS.md 264 of the experimental portal). Narrower concepts and
+// definitions come from the concept's JSON-LD record.
 
 import { LruCache } from '../util/cache.ts';
 import { fetchJson } from '../util/http.ts';
-import { esMsearch, esSearch, splitTitles } from './es.ts';
-import { parseId, uriFor } from './ids.ts';
+import { esMsearch, esSearch } from './es.ts';
+import { localId, parseId, uriFor, wayLevels } from './ids.ts';
 import { labelOf } from './linkedart.ts';
 import { labelsFor, resolveConcept } from './lookup.ts';
+import { allNames, conceptClause } from './records.ts';
 
 type Json = Record<string, any>;
 
@@ -29,12 +34,16 @@ export interface Concept extends ConceptRef {
 
 const asArray = <T>(v: T | T[] | null | undefined): T[] => (v == null ? [] : Array.isArray(v) ? v : [v]);
 const idOf = (uri: unknown): string => parseId(String(uri))?.id ?? String(uri).split(':').pop() ?? String(uri);
-const refOf = (node: Json): ConceptRef => ({ id: idOf(node.id), label: labelOf(node) ?? idOf(node.id) });
 
 function languageValue(values: unknown, language: string): string | undefined {
   const hit = asArray(values as Json[]).find((v) => v && typeof v === 'object' && v['@language'] === language);
   return hit ? String(hit['@value']) : undefined;
 }
+
+/** The label of a concept as the index has it (`label` of thesaurus-objects): English, else Dutch, else any. */
+const conceptLabelOf = (node: Json): string | null => languageValue(node.prefLabel, 'en') ?? languageValue(node.prefLabel, 'nl') ?? labelOf(node);
+
+const refOf = (node: Json): ConceptRef => ({ id: idOf(node.id), label: conceptLabelOf(node) ?? idOf(node.id) });
 
 export async function conceptRecord(id: string): Promise<Concept> {
   const uri = uriFor('thesaurus', id);
@@ -45,7 +54,7 @@ export async function conceptRecord(id: string): Promise<Concept> {
     id,
     uri,
     type,
-    label: labelOf(record) ?? id,
+    label: conceptLabelOf(record) ?? id,
     labels: { nl: languageValue(record.prefLabel, 'nl'), en: languageValue(record.prefLabel, 'en') },
     ...(definition ? { definition: definition.length > 400 ? `${definition.slice(0, 400)}…` : definition } : {}),
     schemes: asArray(record.inScheme as Json[]).map(refOf),
@@ -56,23 +65,38 @@ export async function conceptRecord(id: string): Promise<Concept> {
 
 const labelCache = new LruCache<string>(20_000, 6 * 60 * 60_000);
 
-/** Preferred labels for concept ids (from the records; falls back to the search index). */
+/**
+ * Preferred labels for concept ids: from the index (one request for all), and for the few that are
+ * not in it (the concept schemes) from their records.
+ */
 export async function conceptLabels(ids: string[]): Promise<Map<string, string>> {
-  const unique = [...new Set(ids.filter(Boolean))];
-  const failed: string[] = [];
-  await Promise.all(
-    unique
-      .filter((id) => labelCache.get(id) === undefined)
-      .map(async (id) => {
+  const unique = [...new Set(ids.filter(Boolean).map(localId))];
+  const missing = unique.filter((id) => labelCache.get(id) === undefined);
+  if (missing.length) {
+    const indexed = await labelsFor('concepts', missing).catch(() => new Map<string, string | null>());
+    const unknown: string[] = [];
+    for (const id of missing) {
+      const label = indexed.get(id);
+      if (label) labelCache.set(id, label);
+      else unknown.push(id);
+    }
+    await Promise.all(
+      unknown.slice(0, 50).map(async (id) => {
         try {
           labelCache.set(id, (await conceptRecord(id)).label);
         } catch {
-          failed.push(id);
+          // keep the id
         }
       }),
-  );
-  const fallback = failed.length ? await labelsFor('concepts', failed) : new Map<string, string | null>();
-  return new Map(unique.map((id) => [id, labelCache.get(id) ?? fallback.get(id) ?? id]));
+    );
+  }
+  return new Map(ids.filter(Boolean).map((id) => [id, labelCache.get(localId(id)) ?? localId(id)]));
+}
+
+/** The ways from a top concept to this concept, each as a list of concept ids (broad to narrow). */
+export async function conceptPaths(id: string): Promise<string[][]> {
+  const data = await esSearch<{ conceptPath?: string[] }>('concepts', { size: 1, _source: ['conceptPath'], query: { ids: { values: [`thesaurus:${localId(id)}`] } } });
+  return (data.hits.hits[0]?._source.conceptPath ?? []).map(wayLevels);
 }
 
 export interface ResolvedConcept {
@@ -95,8 +119,8 @@ export async function resolveConceptInput(input: string): Promise<ResolvedConcep
     return { id: parsed.id, label: record.label, method: 'concept id' };
   }
   const key = input.trim().toLowerCase();
-  const data = await esSearch<{ title: unknown }>('concepts', { size: 30, _source: ['title'], query: { match_phrase: { title: input } } });
-  const exact = data.hits.hits.filter((hit) => splitTitles(hit._source.title).some((t) => t.toLowerCase() === key)).map((hit) => hit._id);
+  const data = await esSearch<{ title: unknown; label?: unknown }>('concepts', { size: 30, _source: ['title', 'label'], query: { match_phrase: { title: input } } });
+  const exact = data.hits.hits.filter((hit) => allNames('concepts', hit._source).some((t) => t.toLowerCase() === key)).map((hit) => localId(hit._id));
   if (exact.length <= 1) {
     const found = exact[0] ? { id: exact[0] } : await resolveConcept(input);
     if (!found) throw new Error(`No thesaurus concept found for "${input}". Use browse_concepts or search_reference_data (kinds: ["concepts"]) to find its id.`);
@@ -121,7 +145,13 @@ export async function resolveConceptInput(input: string): Promise<ResolvedConcep
 async function conceptUses(ids: string[]): Promise<Map<string, number>> {
   const filters = (make: (id: string) => Record<string, unknown>) => ({ filters: { filters: Object.fromEntries(ids.map((id) => [id, make(id)])) } });
   const responses = await esMsearch([
-    { index: 'persons', body: { size: 0, aggs: { uses: filters((id) => ({ multi_match: { query: id, fields: ['occupations', 'statuses', 'identities'] } })) } } },
+    {
+      index: 'persons',
+      body: {
+        size: 0,
+        aggs: { uses: filters((id) => ({ bool: { should: PERSON_CONCEPT_FIELDS.map((field) => conceptClause(field, id)), minimum_should_match: 1 } })) },
+      },
+    },
     {
       index: 'documents',
       body: {
@@ -139,19 +169,20 @@ async function conceptUses(ids: string[]): Promise<Map<string, number>> {
   );
 }
 
-/** The concept schemes (vocabularies) of the thesaurus, with the number of concepts in each. */
+/** The concept fields of person-objects: occupations (the Occupations scheme), other statuses, identities. */
+export const PERSON_CONCEPT_FIELDS = ['personOccupation', 'personStatus', 'personIdentity'] as const;
+
+/** The concept schemes (vocabularies) of the thesaurus, with the number of concepts in each (a concept can be in several). */
 export async function conceptSchemes(): Promise<Array<ConceptRef & { identifier?: string; concepts: number; top_concepts: number }>> {
-  const data = await esSearch('concepts', {
-    size: 0,
-    aggs: { facets: { nested: { path: 'facets' }, aggs: { roots: { terms: { field: 'facets.concept_hierarchy.tree', size: 100, include: '[^|]+' } } } } },
-  });
-  const buckets: Array<{ key: string; doc_count: number }> = data.aggregations?.facets?.roots?.buckets ?? [];
+  const data = await esSearch('concepts', { size: 0, aggs: { schemes: { terms: { field: 'conceptScheme.tree', size: 200 } } } });
+  const buckets: Array<{ key: string; doc_count: number }> = data.aggregations?.schemes?.buckets ?? [];
   return Promise.all(
     buckets.map(async (bucket) => {
-      const record = await fetchJson<Json>(uriFor('thesaurus', bucket.key)).catch(() => null);
+      const id = localId(bucket.key);
+      const record = await fetchJson<Json>(uriFor('thesaurus', id)).catch(() => null);
       return {
-        id: bucket.key,
-        label: (record && labelOf(record)) ?? bucket.key,
+        id,
+        label: (record && conceptLabelOf(record)) ?? id,
         ...(record?.identifier ? { identifier: String(record.identifier) } : {}),
         concepts: bucket.doc_count,
         top_concepts: asArray(record?.hasTopConcept).length,

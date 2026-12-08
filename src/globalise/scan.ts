@@ -21,7 +21,8 @@ export interface ScanImage {
 /** Looks up a scan's image in its inventory manifest (manifests are cached; one per inventory). */
 export async function scanImage(ref: ScanRef): Promise<ScanImage | null> {
   const manifest = await fetchJson<Obj>(ref.manifestUri);
-  const canvas = asArray<Obj>(manifest.items).find((item) => item?.id === ref.canvasUri);
+  // Match by the canvas name: older manifests have their ids on data.globalise.huygens.knaw.nl.
+  const canvas = asArray<Obj>(manifest.items).find((item) => typeof item?.id === 'string' && item.id.endsWith(`/canvas:${ref.scanId}`));
   const body = canvas?.items?.[0]?.items?.[0]?.body;
   const service = asArray<Obj>(body?.service)[0]?.id ?? asArray<Obj>(body?.service)[0]?.['@id'];
   if (!service) return null;
@@ -55,7 +56,10 @@ function firstLang(value: any): string | null {
 interface Word {
   text: string;
   box: [number, number, number, number]; // x, y, w, h
+  /** Start of the word in the page's diplomatic (HTR) text. */
   order: number;
+  /** End of the word in that text, when the transcription gives it. */
+  end?: number;
 }
 
 export interface ScanTranscription {
@@ -79,7 +83,7 @@ export async function scanTranscription(scanId: string): Promise<ScanTranscripti
     const svg = targets.find((t) => t?.selector?.type === 'SvgSelector')?.selector?.value;
     const position = targets.flatMap((t) => asArray<Obj>(t?.selector)).find((s) => s?.type === 'TextPositionSelector');
     const box = svg ? boundingBox(svg) : null;
-    if (text && box) words.push({ text, box, order: Number(position?.start ?? words.length) });
+    if (text && box) words.push({ text, box, order: Number(position?.start ?? words.length), ...(position?.end !== undefined ? { end: Number(position.end) } : {}) });
   }
   words.sort((a, b) => a.order - b.order);
   return { normalized: pageText('#page-normalized'), diplomatic: pageText('#page-htr'), words };
@@ -95,34 +99,46 @@ function boundingBox(svg: string): [number, number, number, number] | null {
   return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
 }
 
-const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
+export const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
 
 /**
- * Finds a quoted passage among the page's words and returns the IIIF region around it.
- * Tolerant of HTR noise: the best window with at least half of the quote's words matching wins.
+ * The best alignment of a quote's words with a run of words: greedy, allowing one skipped word on
+ * either side per step, so it tolerates HTR noise. Null unless at least half of the quote matches.
  */
-export function locateQuote(words: Word[], quote: string, padding = 60): { region: string; matchedWords: number; quoteWords: number; matchedText: string } | null {
+export function alignWords(words: string[], quote: string): { start: number; end: number; score: number; quoteWords: number } | null {
   const target = quote.split(/\s+/).map(normaliseWord).filter(Boolean);
   if (!target.length || !words.length) return null;
-  const normalised = words.map((w) => normaliseWord(w.text));
   let best = { start: -1, end: -1, score: 0 };
-  for (let start = 0; start < normalised.length; start += 1) {
-    if (normalised[start] !== target[0] && normalised[start] !== target[1]) continue;
+  for (let start = 0; start < words.length; start += 1) {
+    if (words[start] !== target[0] && words[start] !== target[1]) continue;
     let score = 0;
     let t = 0;
     let i = start;
-    // Greedy alignment allowing one skipped word on either side per step.
-    while (i < normalised.length && t < target.length) {
-      if (normalised[i] === target[t]) {
+    while (i < words.length && t < target.length) {
+      if (words[i] === target[t]) {
         score += 1;
         i += 1;
         t += 1;
-      } else if (normalised[i + 1] === target[t]) i += 1;
+      } else if (words[i + 1] === target[t]) i += 1;
       else t += 1;
     }
     if (score > best.score) best = { start, end: i - 1, score };
   }
   if (best.start < 0 || best.score < Math.max(1, Math.ceil(target.length / 2))) return null;
+  return { ...best, quoteWords: target.length };
+}
+
+/**
+ * Finds a quoted passage among the page's words and returns the IIIF region around it.
+ * Tolerant of HTR noise: the best window with at least half of the quote's words matching wins.
+ */
+export function locateQuote(
+  words: Word[],
+  quote: string,
+  padding = 60,
+): { region: string; matchedWords: number; quoteWords: number; matchedText: string; htr?: { start: number; end: number } } | null {
+  const best = alignWords(words.map((w) => normaliseWord(w.text)), quote);
+  if (!best) return null;
   const span = words.slice(best.start, best.end + 1);
   const x0 = Math.min(...span.map((w) => w.box[0])) - padding;
   const y0 = Math.min(...span.map((w) => w.box[1])) - padding;
@@ -133,12 +149,26 @@ export function locateQuote(words: Word[], quote: string, padding = 60): { regio
   return {
     region: `${x},${y},${Math.round(x1 - x)},${Math.round(y1 - y)}`,
     matchedWords: best.score,
-    quoteWords: target.length,
+    quoteWords: best.quoteWords,
     matchedText: span.map((w) => w.text).join(' '),
+    ...(span.at(-1)!.end !== undefined ? { htr: { start: span[0].order, end: span.at(-1)!.end! } } : {}),
   };
 }
 
+/**
+ * Finds a quoted passage in a text (the text of a document as the index has it): where it starts
+ * and ends, as character offsets, so that the exact text can be sent to the viewer as a snippet.
+ */
+export function locateInText(text: string, quote: string): { start: number; end: number; matchedWords: number; quoteWords: number } | null {
+  const tokens = [...text.matchAll(/\S+/g)].map((m) => ({ word: normaliseWord(m[0]), start: m.index, end: m.index + m[0].length })).filter((t) => t.word);
+  const best = alignWords(tokens.map((t) => t.word), quote);
+  if (!best) return null;
+  return { start: tokens[best.start].start, end: tokens[best.end].end, matchedWords: best.score, quoteWords: best.quoteWords };
+}
+
 export interface PageAnnotation {
+  /** The annotation's id (…/annotations:entities:<scan>#annotation:12): the viewer highlights it with ?annotation=. */
+  id: string | null;
   kind: 'entity' | 'event';
   type: string;
   label: string | null;
@@ -148,6 +178,8 @@ export interface PageAnnotation {
   links: string[];
   /** IIIF URL of the region on the scan, when the annotation has one. */
   region: string | null;
+  /** Where the annotation is in the page's diplomatic (HTR) text. */
+  htr: { start: number; end: number } | null;
 }
 
 /** Entity and event annotations on one scan, flattened. */
@@ -162,7 +194,11 @@ export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]>
       const targets = asArray<Obj>(anno.target);
       const quote = targets.flatMap((t) => asArray<Obj>(t?.selector)).find((s) => s?.type === 'TextQuoteSelector')?.exact ?? null;
       const region = targets.find((t) => t?.type === 'DigitalObject' && typeof t.id === 'string' && !t.id.includes('/full/'))?.id ?? null;
+      const onHtr = targets.find((t) => String(t?.source?.id ?? t?.source ?? '').endsWith('#page-htr'));
+      const position = asArray<Obj>(onHtr?.selector).find((s) => s?.type === 'TextPositionSelector');
+      const htr = position && Number.isFinite(Number(position.start)) && Number.isFinite(Number(position.end)) ? { start: Number(position.start), end: Number(position.end) } : null;
       return {
+        id: typeof anno.id === 'string' ? anno.id : null,
         kind,
         type: String(asArray(subject.type)[0] ?? asArray(body.type)[0] ?? ''),
         label: body.label ?? labelOf(body) ?? null,
@@ -170,17 +206,20 @@ export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]>
         quote,
         links: collectUris(body),
         region,
+        htr,
       };
     });
   return [...flatten(entities, 'entity'), ...flatten(events, 'event')];
 }
+
+const GLOBALISE_URI = /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//;
 
 function collectUris(node: unknown, out = new Set<string>(), depth = 0): string[] {
   if (depth > 8 || !node || typeof node !== 'object') return [...out];
   if (Array.isArray(node)) node.forEach((n) => collectUris(n, out, depth + 1));
   else {
     const id = (node as Obj).id;
-    if (typeof id === 'string' && id.startsWith(config.dataBase) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
+    if (typeof id === 'string' && GLOBALISE_URI.test(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
     Object.values(node as Obj).forEach((v) => collectUris(v, out, depth + 1));
   }
   return [...out];
