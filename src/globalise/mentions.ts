@@ -4,18 +4,27 @@
 // the search proxy. The annotated highlighter, however, marks every matching span with
 // `_hit_term=…`. With tiny fragments it returns just the matches (about 5% of the full text) and
 // the marker count equals Lucene's term frequency (checked against `explain` freq, also on the
-// largest document of 2.9M characters). A phrase counts once per occurrence; an entity id
-// (placeId:…) counts each tagged span.
+// largest document of 2.9M characters). A phrase counts once per occurrence.
+//
+// Since the index of 9 December 2026 every word of a name carries the tokens itself, so a tag or
+// id (placeId:…) marks each word: "Kaap de Goede Hoop" is four marks. A run of marks with the same
+// term, with only white space between them, counts as one mention. The fragments are short
+// passages around the hits (not single words), so that the words of a name come in one fragment;
+// a name that a fragment boundary cuts is joined again when one fragment ends with the hit and the
+// next starts with it. That rule can join two mentions in different passages that happen to meet
+// it; it is rare, and the count is then one too low.
 
+import { DATE_BEGIN } from './documentFields.ts';
 import { esSearch, type EsQuery } from './es.ts';
+import { parseWords } from './annotatedText.ts';
 
-/** Highlight settings that return only the matching spans. */
+/** Highlight settings that return the passages around the hits, and nothing else. */
 export function mentionHighlight(highlightQuery: EsQuery) {
   return {
     fields: {
       annotatedText: {
         type: 'annotated',
-        fragment_size: 1,
+        fragment_size: 40,
         number_of_fragments: 10_000,
         highlight_query: highlightQuery,
       },
@@ -33,26 +42,43 @@ export interface MentionTally {
 
 export const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface: new Map() });
 
-const MARKER_RE = /\[([^\]]*)\]\(_hit_term=([^&)]*)/g;
+// Between two words of one name: spaces, at most one line break.
+const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
 
-function decodeTerm(raw: string): string {
-  try {
-    return decodeURIComponent(raw.replace(/\+/g, ' ')).replace(/^annotatedText:/, '');
-  } catch {
-    return raw;
-  }
-}
-
+/** Counts the mentions in highlight fragments (in the order of the text): a run of hits with the same term is one. */
 export function tallyFragments(fragments: string[], into: MentionTally = emptyTally()): MentionTally {
+  let open: { term: string; surface: string } | null = null;
+  const close = () => {
+    if (!open) return;
+    into.total += 1;
+    into.byTerm.set(open.term, (into.byTerm.get(open.term) ?? 0) + 1);
+    const surface = open.surface.replace(/\s+/g, ' ').trim().toLowerCase();
+    into.bySurface.set(surface, (into.bySurface.get(surface) ?? 0) + 1);
+    open = null;
+  };
   for (const fragment of fragments) {
-    for (const match of fragment.matchAll(MARKER_RE)) {
-      into.total += 1;
-      const term = decodeTerm(match[2]);
-      into.byTerm.set(term, (into.byTerm.get(term) ?? 0) + 1);
-      const surface = match[1].replace(/\s+/g, ' ').trim().toLowerCase();
-      into.bySurface.set(surface, (into.bySurface.get(surface) ?? 0) + 1);
+    // Text before the first hit: only white space keeps a run open from the fragment before.
+    let between = '';
+    let atStart = true;
+    for (const segment of parseWords(fragment)) {
+      if (typeof segment === 'string' || !segment.hit) {
+        between += typeof segment === 'string' ? segment : segment.surface;
+        continue;
+      }
+      const term = segment.hitTerm ?? '';
+      const continues = open !== null && (open as { term: string }).term === term && (atStart ? !between.trim() : BETWEEN_WORDS.test(between));
+      if (continues) open!.surface += ` ${segment.surface}`;
+      else {
+        close();
+        open = { term, surface: segment.surface };
+      }
+      between = '';
+      atStart = false;
     }
+    // A fragment that goes on after its last hit ends the run there.
+    if (between.trim()) close();
   }
+  close();
   return into;
 }
 
@@ -84,7 +110,7 @@ export interface CountedDocument {
   id: string;
   identifier: string;
   title?: string;
-  startDate?: string;
+  dateBegin?: string;
   settlement?: string;
   mentions: number;
 }
@@ -101,7 +127,7 @@ export interface CorpusCount {
   perDocument: CountedDocument[];
 }
 
-const SOURCE = ['id', 'identifier', 'title', 'startDate', 'settlement'];
+const SOURCE = ['id', 'identifier', 'title', DATE_BEGIN, 'settlement'];
 
 /** Counts every matching document, in batches (search_after on the id keyword). */
 export async function countExact(query: EsQuery, highlightQuery: EsQuery, documents: number, batch = 100): Promise<CorpusCount> {
@@ -168,5 +194,5 @@ export async function countEstimate(query: EsQuery, highlightQuery: EsQuery, doc
 }
 
 function pick(source: Record<string, string>): Omit<CountedDocument, 'mentions'> {
-  return { id: source.id, identifier: source.identifier, title: source.title, startDate: source.startDate, settlement: source.settlement || undefined };
+  return { id: source.id, identifier: source.identifier, title: source.title, dateBegin: source[DATE_BEGIN], settlement: source.settlement || undefined };
 }

@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { config } from '../config.ts';
 import { LruCache } from './cache.ts';
 import { Semaphore } from './semaphore.ts';
@@ -11,6 +12,36 @@ export class UpstreamError extends Error {
     this.status = status;
     this.url = url;
   }
+}
+
+/** A request body that the search server would refuse, even gzipped: not sent. */
+export class RequestTooLargeError extends UpstreamError {
+  constructor(bytes: number, url: string) {
+    super(
+      `This search is too large for the Globalise search server (${bytes} bytes gzipped; it takes about ${config.maxRequestBytes}). Use a narrower concept or region, or fewer words or spelling variants.`,
+      413,
+      url,
+    );
+  }
+}
+
+// Bodies up to this size are sent as they are; larger ones gzipped, which the server accepts.
+const PLAIN_BODY_BYTES = 4_000;
+
+/**
+ * The body as it is sent: as it is when small, otherwise gzipped (the search server takes about
+ * 10 KB, and many ids zip to less than half). Throws for a body that is still too large.
+ */
+export function encodeBody(body: string, url = ''): { body: string | Uint8Array<ArrayBuffer>; gzipped: boolean } {
+  if (Buffer.byteLength(body) <= PLAIN_BODY_BYTES) return { body, gzipped: false };
+  const zipped = gzipSync(body);
+  if (zipped.byteLength > config.maxRequestBytes) throw new RequestTooLargeError(zipped.byteLength, url);
+  return { body: new Uint8Array(zipped), gzipped: true };
+}
+
+/** Whether a body fits within what the search server takes (gzipped when large). */
+export function bodyFits(body: string): boolean {
+  return Buffer.byteLength(body) <= PLAIN_BODY_BYTES || gzipSync(body).byteLength <= config.maxRequestBytes;
 }
 
 const upstream = new Semaphore(config.maxConcurrentUpstream);
@@ -48,13 +79,15 @@ async function doFetch<T>(url: string, method: string, options: FetchJsonOptions
     'User-Agent': config.userAgent,
   };
   if (options.contentType) headers['Content-Type'] = options.contentType;
+  const encoded = options.body === undefined ? undefined : encodeBody(options.body, url);
+  if (encoded?.gzipped) headers['Content-Encoding'] = 'gzip';
 
   let response: Response;
   try {
     response = await fetch(url, {
       method,
       headers,
-      body: options.body,
+      body: encoded?.body,
       redirect: 'follow',
       signal: AbortSignal.timeout(config.requestTimeoutMs),
     });

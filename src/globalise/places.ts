@@ -26,7 +26,9 @@
 import { config } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
 import { fetchJson } from '../util/http.ts';
-import { esSearch, esSearchIndices, splitTitles } from './es.ts';
+import { parseWords } from './annotatedText.ts';
+import { countParts, settlementPlace } from './documentFields.ts';
+import { batchesThatFit, esSearch, esSearchIndices, splitTitles } from './es.ts';
 import { localId, parseId, uriFor, wayLeaves } from './ids.ts';
 
 export interface GeoPoint {
@@ -203,23 +205,30 @@ async function loadPlaceGraph(): Promise<PlaceGraph> {
   return buildPlaceGraph(records, { ways, labels, documents, indexVersion });
 }
 
-/** Documents linking each id, in batches of one filters aggregation each. */
-async function documentCounts(ids: string[]): Promise<Map<string, number>> {
+/** One filters aggregation that counts the documents of a query per place id. */
+const placeCountBody = (query: Record<string, unknown>, ids: string[]) => ({
+  size: 0,
+  query,
+  aggs: { places: { filters: { filters: Object.fromEntries(ids.map((id) => [id, placeTerm(id)])) } } },
+});
+
+/**
+ * Documents of a query per place id: one filters aggregation per request, in batches small
+ * enough for the search server (it takes about 10 KB).
+ */
+async function countPerPlace(query: Record<string, unknown>, ids: string[]): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
-  const batches: string[][] = [];
-  for (let i = 0; i < ids.length; i += 1000) batches.push(ids.slice(i, i + 1000));
   await Promise.all(
-    batches.map(async (batch) => {
-      const data = await esSearch('documents', {
-        size: 0,
-        query: { match_all: {} },
-        aggs: { places: { filters: { filters: Object.fromEntries(batch.map((id) => [id, placeTerm(id)])) } } },
-      });
+    batchesThatFit(ids, (batch) => placeCountBody(query, batch)).map(async (batch) => {
+      const data = await esSearch('documents', placeCountBody(query, batch));
       for (const [id, bucket] of Object.entries<any>(data.aggregations?.places?.buckets ?? {})) counts.set(id, bucket.doc_count ?? 0);
     }),
   );
   return counts;
 }
+
+/** Documents linking each id. */
+const documentCounts = (ids: string[]) => countPerPlace({ match_all: {} }, ids);
 
 export const placeTerm = (id: string) => ({ term: { annotatedText: `placeId:${id}` } });
 
@@ -503,21 +512,30 @@ export const PLACE_SOURCE = `${config.searchBase}/place-objects/_search`;
 
 const settlementCache = new LruCache<string[]>(1, 6 * 60 * 60_000);
 
-/** Every distinct place of writing (documents.settlement), cached. */
-function settlementValues(): Promise<string[]> {
+/**
+ * Every distinct place of writing (documents.settlement), cached. A document sent from more than
+ * one settlement has them joined ("Batavia,Surat"): these are the settlements themselves.
+ */
+export function settlementValues(): Promise<string[]> {
   return settlementCache.getOrCompute('settlements', async () => {
     const data = await esSearch('documents', { size: 0, aggs: { s: { terms: { field: 'settlement', size: 5000 } } } });
-    return (data.aggregations?.s?.buckets ?? []).map((b: any) => String(b.key)).filter(Boolean);
+    const counted = (data.aggregations?.s?.buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) }));
+    return countParts(counted).map((part) => part.value);
   });
 }
 
 /**
- * Places of writing whose name is a spelling of a place in the region. The settlement field is
- * text, not a place id, so this is a name match (e.g. "Cochin" → GLOB_299): homonyms can match.
+ * Places of writing in the region: those whose place record (src/data/settlementPlaces.ts, read
+ * from the records of their documents) is in the region, and those whose name is a spelling of a
+ * place in it (e.g. "Cochin" → GLOB_299), where homonyms can match.
  */
 export async function settlementsIn(places: PlaceNode[]): Promise<string[]> {
+  const ids = new Set(places.map((n) => n.id));
   const names = new Set(places.flatMap((n) => n.names.map(normaliseName)).filter((n) => n.length > 2));
-  return (await settlementValues()).filter((value) => names.has(normaliseName(value)));
+  return (await settlementValues()).filter((value) => {
+    const place = settlementPlace(value);
+    return (place !== undefined && ids.has(place)) || names.has(normaliseName(value));
+  });
 }
 
 // --- Places mentioned in documents --------------------------------------------------------
@@ -529,29 +547,46 @@ export interface DocumentPlace {
   spellings: string[];
 }
 
-const SPAN_RE = /\[([^\]]*)\]\(([^)]*)\)/g;
-const PLACE_ID_RE = /(?:^|&)placeId%3A([^&]+)/g;
+// Between two words of one name: spaces, at most one line break.
+const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
 
-/** Linked places in highlight fragments, most mentioned first. Pure. */
+/**
+ * Linked places in highlight fragments, most mentioned first. Pure. The index links every word of
+ * a name by itself, so a run of words linked to the same place is one mention, also when a
+ * fragment boundary cuts it (see tallyFragments in mentions.ts).
+ */
 export function placesInFragments(fragments: string[]): DocumentPlace[] {
   const tally = new Map<string, { mentions: number; spellings: Map<string, number> }>();
+  let open: { id: string; surface: string } | null = null;
+  const close = () => {
+    if (!open) return;
+    const surface = open.surface.replace(/\s+/g, ' ').trim();
+    const entry = tally.get(open.id) ?? { mentions: 0, spellings: new Map() };
+    entry.mentions += 1;
+    if (surface) entry.spellings.set(surface, (entry.spellings.get(surface) ?? 0) + 1);
+    tally.set(open.id, entry);
+    open = null;
+  };
   for (const fragment of fragments) {
-    for (const span of fragment.matchAll(SPAN_RE)) {
-      const surface = span[1].replace(/\s+/g, ' ').trim();
-      for (const match of span[2].matchAll(PLACE_ID_RE)) {
-        let id = match[1];
-        try {
-          id = decodeURIComponent(id);
-        } catch {
-          // keep as is
-        }
-        const entry = tally.get(id) ?? { mentions: 0, spellings: new Map() };
-        entry.mentions += 1;
-        if (surface) entry.spellings.set(surface, (entry.spellings.get(surface) ?? 0) + 1);
-        tally.set(id, entry);
+    let between = '';
+    let atStart = true;
+    for (const segment of parseWords(fragment)) {
+      if (typeof segment === 'string' || !segment.placeId) {
+        between += typeof segment === 'string' ? segment : segment.surface;
+        continue;
       }
+      const current = open as { id: string; surface: string } | null;
+      if (current && current.id === segment.placeId && (atStart ? !between.trim() : BETWEEN_WORDS.test(between))) current.surface += ` ${segment.surface}`;
+      else {
+        close();
+        open = { id: segment.placeId, surface: segment.surface };
+      }
+      between = '';
+      atStart = false;
     }
+    if (between.trim()) close();
   }
+  close();
   return [...tally.entries()]
     .sort((a, b) => b[1].mentions - a[1].mentions)
     .map(([id, v]) => ({ id, mentions: v.mentions, spellings: [...v.spellings.entries()].sort((a, b) => b[1] - a[1]).map(([s]) => s) }));
@@ -570,7 +605,7 @@ export async function placesInDocuments(uris: string[]): Promise<Map<string, Doc
     query: { bool: { filter: [{ terms: { id: uris } }] } },
     highlight: {
       fields: {
-        annotatedText: { type: 'annotated', fragment_size: 1, number_of_fragments: 10_000, highlight_query: { prefix: { annotatedText: 'placeId:' } } },
+        annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: { prefix: { annotatedText: 'placeId:' } } },
       },
     },
   });
@@ -578,16 +613,9 @@ export async function placesInDocuments(uris: string[]): Promise<Map<string, Doc
   return out;
 }
 
-/** Documents of a result set per candidate place: one filters aggregation per 1000 places. */
+/** Documents of a result set per candidate place (only places with documents). */
 export async function placeCountsInResult(query: Record<string, unknown>, candidates: PlaceNode[]): Promise<Map<string, number>> {
-  const batches: PlaceNode[][] = [];
-  for (let i = 0; i < candidates.length; i += 1000) batches.push(candidates.slice(i, i + 1000));
-  const counts = new Map<string, number>();
-  await Promise.all(
-    batches.map(async (batch) => {
-      const data = await esSearch('documents', { size: 0, query, aggs: { places: { filters: { filters: Object.fromEntries(batch.map((n) => [n.id, placeTerm(n.id)])) } } } });
-      for (const [id, b] of Object.entries<any>(data.aggregations?.places?.buckets ?? {})) if (b.doc_count) counts.set(id, b.doc_count);
-    }),
-  );
+  const counts = await countPerPlace(query, candidates.map((n) => n.id));
+  for (const [id, count] of counts) if (!count) counts.delete(id);
   return counts;
 }

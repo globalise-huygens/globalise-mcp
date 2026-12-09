@@ -163,7 +163,7 @@ export function registerExplorePlaces(server: McpServer) {
         place_data_explanation: placeDataExplanation(!!(args.region?.bbox || args.region?.near || (args.nearby_km ?? 25) > 0)),
         how_to_read:
           'documents = documents in the whole corpus whose text links a mention to this place id. Places with 0 documents (for example the GAVOC atlas places and modern administrative regions) are never linked in the text; a region finds documents only through the linked places inside it. reference_records_here counts the person, ship, organisation, polity and conversion records whose place field has this place or a place within it (persons: places of birth, death, residence or service; ships: places of building, voyages, ownership); list them with search_reference_data (place=…) or analyze_persons (place=…).',
-        provenance: provenance([PLACE_SOURCE, `${config.searchBase}/documents/_search`], caveats, [graph.indexVersion, await indexVersion('documents')]),
+        provenance: provenance([PLACE_SOURCE, `${config.searchBase}/${config.documentsIndex}/_search`], caveats, [graph.indexVersion, await indexVersion('documents')]),
       });
     }),
   );

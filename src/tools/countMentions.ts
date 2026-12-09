@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
+import { DATE_BEGIN } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { viewerUrlForDocument } from '../globalise/ids.ts';
 import { countEstimate, countExact, topEntries, type CorpusCount } from '../globalise/mentions.ts';
@@ -18,7 +19,7 @@ export function registerCountMentions(server: McpServer) {
     {
       title: 'Count mentions (not documents)',
       description:
-        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, place ids, role/annotation tags). Returns the total, the spellings actually matched (useful with wildcards), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval.',
+        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, place ids, role/annotation tags). Returns the total, the spellings actually matched (useful with wildcards), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval. A tag or id marks every word of a name; a run of such words counts as one mention. Words in the English translation (translation:( … )) narrow the documents but are not counted.',
       inputSchema: {
         ...documentFilterShape,
         max_exact_documents: z.number().int().min(10).max(2000).default(500).describe('Count every document when the search matches at most this many; otherwise estimate from a sample.'),
@@ -30,7 +31,11 @@ export function registerCountMentions(server: McpServer) {
     safe(async (args: Args) => {
       const built = await buildFromArgs(args);
       if (!built.highlight) {
-        throw new Error('Nothing in this search occurs in the text (only filters such as year, settlement or document type). Add words, a phrase, an entity id or an annotation type to count mentions of.');
+        throw new Error(
+          built.searchesTranslation
+            ? 'count_mentions counts occurrences in the Dutch transcription, and this search only has words in the translation (translation:( … )). Add the Dutch words, an entity id or an annotation type to count, or use search_documents for the documents whose translation matches.'
+            : 'Nothing in this search occurs in the text (only filters such as year, settlement or document type). Add words, a phrase, an entity id or an annotation type to count mentions of.',
+        );
       }
 
       const total = await esSearch('documents', { size: 0, track_total_hits: true, query: built.query });
@@ -66,14 +71,14 @@ export function registerCountMentions(server: McpServer) {
         top_documents: [...result.perDocument]
           .sort((a, b) => b.mentions - a.mentions)
           .slice(0, args.top_documents ?? 10)
-          .map((d) => ({ document_id: d.identifier, title: d.title, date: d.startDate, settlement: d.settlement ?? null, mentions: d.mentions, viewer_url: viewerUrlForDocument(d.identifier) })),
+          .map((d) => ({ document_id: d.identifier, title: d.title, date: d.dateBegin, settlement: d.settlement ?? null, mentions: d.mentions, viewer_url: viewerUrlForDocument(d.identifier) })),
         ...(exact ? {} : { breakdowns_note: 'by_query_term, spellings_found and top_documents are based on the sample.' }),
         what_counts: WHAT_COUNTS,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         provenance: provenance(
-          [`${config.searchBase}/documents/_search`],
+          [`${config.searchBase}/${config.documentsIndex}/_search`],
           [...built.caveats, 'HTR errors hide some occurrences; long registers and lists can dominate totals, so also look at per-document figures and top_documents.'],
           [await indexVersion('documents')],
         ),
@@ -89,7 +94,7 @@ async function byDecade(result: CorpusCount) {
   const corpus = await esSearch('documents', {
     size: 0,
     query: { match_all: {} },
-    aggs: { years: { date_histogram: { field: 'startDate', calendar_interval: 'year', min_doc_count: 1 } } },
+    aggs: { years: { date_histogram: { field: DATE_BEGIN, calendar_interval: 'year', min_doc_count: 1 } } },
   });
   const corpusByDecade = new Map<number, number>();
   for (const b of corpus.aggregations?.years?.buckets ?? []) {
@@ -98,7 +103,7 @@ async function byDecade(result: CorpusCount) {
   }
   const mentions = new Map<number, { mentions: number; documents: number }>();
   for (const d of result.perDocument) {
-    const year = Number(d.startDate?.slice(0, 4));
+    const year = Number(d.dateBegin?.slice(0, 4));
     if (!Number.isFinite(year)) continue;
     const decade = Math.floor(year / 10) * 10;
     const entry = mentions.get(decade) ?? { mentions: 0, documents: 0 };

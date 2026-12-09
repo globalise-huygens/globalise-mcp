@@ -44,21 +44,24 @@ The research portal (scan and transcription viewer, object cards) is at ${config
 The search indices behind this server are work in progress; fields are being added.
 
 ## Tools
-- search_documents: full-text + structured search in the annotated transcriptions.
-- analyze_distribution: how a result set is spread over time, settlements, places mentioned,
+- search_documents: full-text + structured search in the annotated transcriptions, and in the
+  English machine translation with translation:( … ) (snippets of both, each translation snippet
+  with its scan); filters for date, place of writing, language, document type, inventory.
+- analyze_distribution: how a result set is spread over time, settlements, languages, places mentioned,
   document types, professions and archive series, compared with the whole corpus (to correct for coverage bias).
 - count_mentions: how often the search terms occur in total (not how many documents), with the
   spellings matched, mentions per decade normalised by corpus size, and the top documents.
 - corpus_statistics: live overview figures of the whole dataset (documents, scans, reference records,
-  tagged and linked annotations), and what cannot be counted yet.
+  tagged and linked annotations, languages, places of writing, translations), the kinds of tokens
+  in the annotated text (annotation_tokens), and what cannot be counted yet.
 - search_reference_data: find persons, places, ships, organisations, polities, thesaurus concepts
   and currency/unit conversions, by name and/or by classification, place (records linked to a
   place or anything within it) and period.
 - explore_places: the geography of the place records: a place's coordinates, what it is part of,
   what it contains, what overlaps it and what lies near it; or every place in a region (a place to
   look inside, a bounding box, or a radius), with document counts.
-- map_documents: puts a search on a map: documents per place (with coordinates and rates per
-  1000), the region outline; opens an interactive globe/map in clients that support MCP Apps.
+- map_documents: puts a search on a map: documents per place mentioned (with coordinates and rates
+  per 1000), or per place of writing (points="places_of_writing"), the region outline; opens an interactive globe/map in clients that support MCP Apps.
   search_documents also lists the linked places of each document (with coordinates).
 - Geographic filters: search_documents, analyze_distribution and count_mentions take a region
   (within a place, a bbox, or near a place/point with radius_km); the query language has within:.
@@ -107,13 +110,25 @@ ARCHIVE (NL-HaNA 1.04.02, VOC)
          │  image: IIIF Image API at the Nationaal Archief (service.archief.nl)
          └─ DOCUMENT (e.g. NL-HaNA_1.04.02_1968_0347-0350) = a run of consecutive scans
              <data>/document:<id>  Linked Art record: title, date, place of writing, document type
-             Indexed in "documents" with annotatedText, title, startDate/endDate, settlement,
-             inventoryNumber, archive hierarchy (eadIdPaths), documentTypeIdPaths, professionIdPaths.
+             Indexed (${config.documentsIndex}) with annotatedText, the English machine translation
+             of the whole document (translation), title, dateBegin/dateEnd, settlement (place of
+             writing by name; "Batavia,Surat" for a document sent from two), language (ISO 639-3
+             codes, a document can have several), inventoryNumber, archive hierarchy (eadIdPaths),
+             document types (documentTypeIdPaths, for most documents). professionIdPaths is empty.
 
-TEXT ANNOTATIONS (inside annotatedText)
- - type: Person, Place, Group, HumanMadeObject (ships, objects), PersistentItem, Dimension
-   (quantities/money), TimeSpan (dates), and event/state types (Voyage, Move, Payment, Attack,
-   CorrespondenceEvent, PhysicalLocativeStatus, SocialRelationStatus, ...).
+TEXT ANNOTATIONS (inside annotatedText): tokens on every tagged WORD
+ - ner:<type> for things: Person, Place, Group, HumanMadeObject (ships, objects), PersistentItem,
+   Dimension (quantities/money), TimeSpan (dates). event:<type> for the 28 event/state types (Voyage,
+   Move, Payment, Attack, CorrespondenceEvent, PhysicalLocativeStatus, SocialRelationStatus, ...),
+   an earlier version of the event ontology, grouped in its seven categories (Movement & transport;
+   Possession, trade, finances; Communication & meetings; Relations, employment, leadership;
+   Coercion, control, punishment; Conflict & violence; Improvement & deterioration). Not yet the 75
+   event classes of the typology, nor the 15 entity classes (commodity, ship type, ...): those are in
+   the annotation pages of the scans only. A newer index is announced with more tokens per word;
+   corpus_statistics with annotation_tokens=true lists what the text has now.
+ - Every word of a name carries the tokens itself ("[Kaap](ner:Place) [de](ner:Place) ..."): where
+   a name starts and ends is not recorded. The tools join neighbouring words with the same tags
+   into one mention, so two names of the same kind written right after each other become one.
  - Entity types describe the form of the words, not what they refer to: a place name is tagged as
    a place even when, in context, it stands for a ruler or a state.
  - placeId → PLACE record (place-objects). Most place mentions carry a link (corpus_statistics gives
@@ -298,12 +313,17 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   documents alongside totals. Above a threshold (default 500 documents) mention totals are
   estimates from a random sample, reported with a 95% interval.
 - Document totals above 10,000 are exact only when requested; paging stops at 10,000 hits.
-- Relevance ranking is lexical (BM25), not semantic. The English translations in the records are
-  machine translations by a language model from the machine transcription, unchecked, and cannot be
-  searched yet. Pages without one, and any translation or summary you make yourself, are your own
-  and unchecked: say so.
+- Relevance ranking is lexical (BM25), not semantic. The English translations are machine
+  translations by a language model from the machine transcription, unchecked. They can be searched
+  with translation:( … ), as written (no stemming: pepper does not find peppers), and the snippets
+  of a long translation are marked only in its first million characters. A hit in the translation
+  is not a reading of the source: find the Dutch passage and quote that. Pages without a
+  translation, and any translation or summary you make yourself, are your own and unchecked: say so.
+- Document-level professions are not in the current index; profession: and concept: search the
+  role concepts on person words, with the concepts below the one asked for (a very large group keeps
+  its most used concepts only: query_interpretation says how many were left out).
 - The indices are work in progress and are rebuilt periodically; cite the index version that the
-  tools report (e.g. annotated-documents.2026.11.05) together with document/scan ids.
+  tools report (e.g. annotated-documents.2026.12.09) together with document/scan ids.
 
 ## Interpretation, and your own role
 - A search result is a fragment of a larger document, shaped by its type, author and purpose. Read
@@ -335,19 +355,37 @@ Fields (can also be combined inside proximity groups):
   person:"Jan Pietersz"     a literal name
   ship:gzm_ship0511         a ship by record id (all names); organisation:ORG_x; polity:Polity_x
   role:koopman              a person mention tagged with this role concept (label or uuid)
-  profession:<label|uuid>   document-level profession facet, includes narrower concepts
-  concept:<uuid>            any use of a thesaurus concept
+  profession:<label|uuid>   a person mention tagged with this occupation or any below it
+                            (profession:"military occupations": 306 concepts)
+  concept:<uuid>            any use of a thesaurus concept (and those below it): role tags,
+                            document types
   annotation:Payment        a tag type: Person, Place, Voyage, Attack, Payment, Dimension, ...
-  documenttype:<label|uuid> e.g. documenttype:brief
+  annotation:Betaling       an event type by its English or Dutch label
+  annotation:"Conflict & violence"   an event category: any of its event types (event: = annotation:)
+  annotation:placeId:GLOB2_*         a token as the index writes it (any key, also the keys of a
+                            newer index; case matters; wildcards allowed)
+  documenttype:<label|uuid> e.g. documenttype:letter (narrower types included)
   title:<words>             words in the document title
-  settlement:Batavia        place of writing (exact; wildcards allowed)
+  settlement:Batavia        place of writing (exact; wildcards allowed); also finds documents
+                            sent from several settlements ("Batavia,Surat")
+  language:French           language of the document, by English name or code (fra)
   archive:<words>           a series/section of the archive description
   inventory:1968            inventory number (wildcards allowed)
   year:1685  year:1680-1690 documents whose date range overlaps
 
+English translation (machine translation of the whole document; no annotations):
+  translation:(pepper cloves)          words in the translation (the rest of the query is
+  translation:((pepper cloves)~5)      searched in the Dutch transcription); words, "phrases",
+  translation:"spice trade"            wildcards, OR, NOT and ( … )~N work inside, fields do not.
+  amsterdam translation:(amsterdam)    a word in both texts
+  Searched as written: no stemming (pepper* for peppers). Results show translation_snippets
+  with the scan each is on; quote the Dutch, not the translation.
+
 Examples:
   (place:GLOB2_937 timmerman)~10
   annotation:Attack settlement:Ceylon year:1650-1660
+  doctype:letter settlement:Ternate slav*
+  translation:((pepper cloves)~5) place:GLOB2_894
   (role:slaaf "verkocht")~8
   (within:"Kerala" peper)~10      pepper near any place in Kerala
 
@@ -355,7 +393,8 @@ Region parameter (search_documents, analyze_distribution, count_mentions):
   region={"within": "GLOB_405"}                          inside a place (as within:)
   region={"near": "GLOB2_894", "radius_km": 50}          around a place (or "near": "-6.13,106.82")
   region={"bbox": {"south": -9, "west": 105, "north": -5, "east": 115}}   a box (Java)
-  region_applies_to: "mentions" (default) | "place_of_writing" (settlement field, by name) | "either"
+  region_applies_to: "mentions" (default) | "place_of_writing" (the settlements whose place is in
+                     the region) | "either"
   Check what a region contains with explore_places first; query_interpretation lists the places
   used and the overlaps followed.
 `;
@@ -415,7 +454,9 @@ exists), made by a language model from the machine transcription
  - quote and cite the Dutch transcription, verified on the scan, and give the translation as an aid;
  - when the translation and the Dutch differ, or a name, number or term looks wrong, follow the Dutch
    and the scan, and say so;
- - the translations cannot be searched yet: search in period Dutch.
+ - translation:( … ) in search_documents searches them (in English, words as written). Use it to
+   find documents you would miss in period Dutch, then read and quote the Dutch passage
+   (translation_snippets give the scan; get_scan or get_document locate_quote find the Dutch).
 `;
 
 const OWN_KNOWLEDGE = `## Your own knowledge: restricted, and always flagged
@@ -493,8 +534,8 @@ on globalise.nl (say what not_in_link and differences list). Be open about uncer
 how certain each finding is and why (checked on the scan, transcription only, snippet, count, your
 interpretation), what is ambiguous, unclear or could not be established, and what tools reported as
 guessed, capped or unresolved; never present a guess as a reading of the sources. English translations
-(get_scan, get_document) are unchecked machine translations by a language model: say so, quote the Dutch,
-and remember they cannot be searched yet. Answer from
+(get_scan, get_document) are unchecked machine translations by a language model: say so, quote the Dutch;
+they can be searched with translation:( … ), but a hit there is not a reading of the source. Answer from
 what the tools return, not from your own knowledge: use that only to search well or give minimal context,
 and whenever you do, mark it explicitly as not coming from the archives (e.g. a separate "Not from the
 archives" section); if the archives do not answer the question, say so. Whenever a search involves places or regions, tell the user which places and mentions it took into account and which it did not, and the place-data limitations, from the tool's place_search_explanation. In every substantive answer, state the limitations that apply

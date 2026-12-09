@@ -2,8 +2,11 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
 import { renderFragment, viewerHitQuery, viewerSnippet, type TextFormat } from '../globalise/annotatedText.ts';
+import { conceptLabels } from '../globalise/concepts.ts';
+import { DATE_BEGIN, DATE_END, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
-import { uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
+import { localId, parseId, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
+import { documentTranslations, locateTranslationSnippets } from '../globalise/translations.ts';
 import { mentionsForDocuments, topEntries, type MentionTally } from '../globalise/mentions.ts';
 import { placeGraph, placesInDocuments, type DocumentPlace, type PlaceGraph } from '../globalise/places.ts';
 import type { Chip } from '../globalise/query.ts';
@@ -17,16 +20,29 @@ interface DocSource {
   settlement?: string;
   inventoryNumber?: string;
   scanCount?: number;
-  startDate?: string;
-  endDate?: string;
+  dateBegin?: string;
+  dateEnd?: string;
   archiveDescription?: string;
+  language?: string[] | string;
+  /** The document types, as concept URIs. */
+  type?: string[] | string;
 }
 
 const SORTS = {
   relevance: undefined,
-  date_asc: [{ startDate: 'asc' }, '_score'],
-  date_desc: [{ endDate: 'desc' }, '_score'],
+  date_asc: [{ [DATE_BEGIN]: 'asc' }, '_score'],
+  date_desc: [{ [DATE_END]: 'desc' }, '_score'],
 } as const;
+
+// The highlighter reads at most a million characters of a text to mark it, and fails the part of
+// the index with a longer translation among its hits (losing its results). The transcription is not
+// read again (its places are indexed), the translation is: mark only its first 999,999 characters.
+const MAX_MARKED_TRANSLATION = 999_999;
+
+/** The id of a concept given as its URI (the `type` of a document). */
+const conceptIdOf = (uri: string): string => parseId(uri)?.id ?? localId(uri);
+
+const asList = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : value ? [String(value)] : []);
 
 type Args = DocumentFilterArgs & {
   sort?: keyof typeof SORTS;
@@ -47,7 +63,7 @@ export function registerSearchDocuments(server: McpServer) {
     {
       title: 'Search VOC documents',
       description:
-        'Search the Globalise corpus of machine-transcribed VOC documents (mostly 1605–1794) by text, tagged entities, date, place of writing, inventory and document type. Returns documents with highlighted snippets (matches in «»), dates, ids and viewer links; when there are text matches, the viewer link opens the scan of the first snippet with the matched words highlighted. The text is early-modern Dutch: search with period spellings and variants. Results are documents, not individual mentions.',
+        'Search the Globalise corpus of machine-transcribed VOC documents (mostly 1605–1794) by text, tagged entities, events, date, place of writing, language, inventory and document type, and (with translation:( … ) in the query) by words in the English machine translation. Returns documents with highlighted snippets (matches in «»), snippets of the translation with the scan each is on, dates, document types, languages, ids and viewer links; when there are text matches, the viewer link opens the scan of the first snippet with the matched words highlighted. The text is early-modern Dutch: search with period spellings and variants. Results are documents, not individual mentions.',
       inputSchema: {
         ...documentFilterShape,
         sort: z.enum(['relevance', 'date_asc', 'date_desc']).default('relevance'),
@@ -75,7 +91,7 @@ export function registerSearchDocuments(server: McpServer) {
         from,
         size: pageSize,
         track_total_hits: args.exact_total ? true : 10_000,
-        _source: ['id', 'identifier', 'title', 'settlement', 'inventoryNumber', 'scanCount', 'startDate', 'endDate', 'archiveDescription'],
+        _source: DOCUMENT_SOURCE,
         query: built.query,
       };
       const sort = SORTS[args.sort ?? 'relevance'];
@@ -90,6 +106,19 @@ export function registerSearchDocuments(server: McpServer) {
               no_match_size: 240,
               ...(built.highlight ? { highlight_query: built.highlight } : {}),
             },
+            ...(built.translationHighlight
+              ? {
+                  [TRANSLATION_FIELD]: {
+                    type: 'unified',
+                    fragment_size: 200,
+                    number_of_fragments: fragments,
+                    pre_tags: ['«'],
+                    post_tags: ['»'],
+                    max_analyzed_offset: MAX_MARKED_TRANSLATION,
+                    highlight_query: built.translationHighlight,
+                  },
+                }
+              : {}),
           },
         };
       }
@@ -111,17 +140,25 @@ export function registerSearchDocuments(server: McpServer) {
         : [new Map<string, DocumentPlace[]>(), null];
       const searched = searchedPlaceIds(built.chips);
 
+      // The document types by their labels, for the whole page at once.
+      const typeLabels = await conceptLabels(response.hits.hits.flatMap((hit) => asList(hit._source.type).map(conceptIdOf))).catch(() => new Map<string, string>());
+      // The snippets of the translation, each on the page of the document whose translation has it.
+      const translated = await translationSnippets(response.hits.hits);
+
       const results = response.hits.hits.map((hit) => {
         const s = hit._source;
         const series = s.archiveDescription?.split(' • ');
         const tally = mentions.get(s.id);
         const documentId = s.identifier ?? hit._id;
         const fragmentsOfHit = hit.highlight?.annotatedText ?? [];
+        const translationSnippets = translated.get(hit._id);
         return {
           document_id: s.identifier ?? hit._id,
           title: s.title,
-          date: s.startDate === s.endDate ? s.startDate : `${s.startDate ?? '?'} / ${s.endDate ?? '?'}`,
-          settlement: s.settlement || null,
+          date: s.dateBegin === s.dateEnd ? s.dateBegin : `${s.dateBegin ?? '?'} / ${s.dateEnd ?? '?'}`,
+          settlement: settlementParts(s.settlement).join(', ') || null,
+          ...(asList(s.language).length ? { languages: asList(s.language).map(languageName) } : {}),
+          ...(asList(s.type).length ? { document_types: asList(s.type).map((uri) => typeLabels.get(conceptIdOf(uri)) ?? conceptIdOf(uri)) } : {}),
           inventory: s.inventoryNumber,
           scans: s.scanCount,
           archive_series: series && series.length > 2 ? series.slice(-2).join(' • ') : s.archiveDescription,
@@ -130,6 +167,7 @@ export function registerSearchDocuments(server: McpServer) {
             ? { mentions: tally.total, spellings: topEntries(tally.bySurface, 5).map((e) => `${e.key} (${e.count})`) }
             : {}),
           snippets: fragmentsOfHit.map((f) => renderFragment(f, format)),
+          ...(translationSnippets?.length ? { translation_snippets: translationSnippets } : {}),
           ...(placesPer > 0 ? documentPlaces(docPlaces.get(s.id) ?? [], graph, searched, placesPer) : {}),
           viewer_url: viewerUrlForDocument(documentId, viewerHighlight(fragmentsOfHit)),
           uri: uriFor('document', s.identifier ?? hit._id),
@@ -146,6 +184,12 @@ export function registerSearchDocuments(server: McpServer) {
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         ...(countMentions ? { mentions_on_this_page: [...mentions.values()].reduce((s, t) => s + t.total, 0) } : {}),
+        ...(built.searchesTranslation
+          ? {
+              translation_note:
+                'translation_snippets are from the English machine translation (unchecked, made by a language model from the transcription); scan_id and viewer_url give the page whose translation has the snippet (null when it runs over two pages). Quote the Dutch: find the passage with get_scan on that scan, or get_document with locate_quote.',
+            }
+          : {}),
         results,
         ...(args.geojson && graph ? { geojson: pageGeojson(results, graph) } : {}),
         ...(placesPer > 0
@@ -158,7 +202,7 @@ export function registerSearchDocuments(server: McpServer) {
           ? 'Use get_document for full text and tags, get_scan (with quote=…) to verify a passage on the scan, analyze_distribution to see how documents spread over time and places, count_mentions for total occurrences.'
           : 'No hits. Try spelling variants (OR), wildcards (*), fuzzy (~), fewer filters, or an entity id from search_reference_data.',
         provenance: provenance(
-          [`${config.searchBase}/documents/_search`],
+          [`${config.searchBase}/${config.documentsIndex}/_search`],
           [...built.caveats, CAVEATS.verify],
           response.hits.hits.length ? response.hits.hits.map((h) => h._index) : [await indexVersion('documents')],
         ),
@@ -167,6 +211,37 @@ export function registerSearchDocuments(server: McpServer) {
     }),
   );
 }
+
+interface TranslationSnippet {
+  text: string;
+  scan_id: string | null;
+  viewer_url: string | null;
+}
+
+/**
+ * The snippets of the translation of each document of the page, placed on their scans: the
+ * record of a document has the translation of each page, and a snippet is on the page whose
+ * translation has its text. Without the record the snippets are given without a scan.
+ */
+async function translationSnippets(hits: Array<{ _id: string; _source: DocSource; highlight?: Record<string, string[]> }>): Promise<Map<string, TranslationSnippet[]>> {
+  const out = new Map<string, TranslationSnippet[]>();
+  await Promise.all(
+    hits.map(async (hit) => {
+      const marked = hit.highlight?.[TRANSLATION_FIELD] ?? [];
+      if (!marked.length) return;
+      const plain = marked.map((fragment) => fragment.replace(/[«»]/g, ''));
+      const pages = await documentTranslations(hit._source.identifier ?? hit._id).catch(() => []);
+      const located = locateTranslationSnippets(plain, pages);
+      out.set(
+        hit._id,
+        marked.map((fragment, i) => ({ text: collapse(fragment), scan_id: located[i]?.scan_id ?? null, viewer_url: located[i]?.viewer_url ?? null })),
+      );
+    }),
+  );
+  return out;
+}
+
+const collapse = (text: string) => text.replace(/\s+/g, ' ').trim();
 
 /** Highlight for the viewer link: all matched words, and the first snippet that has a match. */
 function viewerHighlight(fragments: string[]) {

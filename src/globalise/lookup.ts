@@ -7,6 +7,7 @@ import { esSearch } from './es.ts';
 import { localId, parseId } from './ids.ts';
 import { allNames, displayName, recordKey } from './records.ts';
 import { MAX_SPAN_PLACES, resolveRegion, type RegionSpec } from './places.ts';
+import { languageCode, languageName, settlementParts } from './documentFields.ts';
 import { type Chip, hasWildcard } from './query.ts';
 
 const labelCache = new LruCache<string | null>(20_000, 6 * 60 * 60_000);
@@ -39,6 +40,55 @@ export async function resolveConcept(value: string): Promise<{ id: string; label
   const exact = hits.find((hit) => allNames('concepts', hit._source).some((t) => t.toLowerCase() === key));
   const best = exact ?? hits[0];
   return best ? { id: localId(best._id), label: displayName('concepts', best._source, localId(best._id)) } : null;
+}
+
+/** Most concepts searched as one (personId:<id> each): more do not fit in a request to the search server. */
+export const MAX_NARROWER = 350;
+
+export interface ConceptFamily {
+  /** The concept and the concepts below it that are searched. */
+  ids: string[];
+  /** Concepts below it in the thesaurus. */
+  below: number;
+  /** Concepts below it left out because there were too many (the least used by persons). */
+  left_out: number;
+}
+
+const familyCache = new LruCache<ConceptFamily>(2_000, 6 * 60 * 60_000);
+
+/**
+ * A concept and every concept below it in the thesaurus (any way through it). The text tags a
+ * person word with one concept (personId), so a search for "military occupations" asks for each
+ * of them. A group with more than MAX_NARROWER keeps those that the person records use most.
+ */
+export async function conceptFamily(id: string): Promise<ConceptFamily> {
+  const key = localId(id);
+  return familyCache.getOrCompute(key, async () => {
+    const data = await esSearch('concepts', { size: 5_000, _source: false, query: { match_phrase: { conceptPath: `thesaurus:${key}` } } });
+    const below = [...new Set(data.hits.hits.map((hit) => localId(hit._id)).filter((other) => other !== key))];
+    if (below.length + 1 <= MAX_NARROWER) return { ids: [key, ...below], below: below.length, left_out: 0 };
+    const used = await personUse(key);
+    const ranked = below.filter((other) => used.has(other)).sort((a, b) => (used.get(b) ?? 0) - (used.get(a) ?? 0)).slice(0, MAX_NARROWER - 1);
+    return { ids: [key, ...ranked], below: below.length, left_out: below.length - ranked.length };
+  });
+}
+
+/** Person records at or below each concept below this one (occupations, statuses, identities). */
+async function personUse(id: string): Promise<Map<string, number>> {
+  const fields = ['personOccupation', 'personStatus', 'personIdentity'];
+  const include = `(.*\\|)?thesaurus:${id}(\\|.*)?`;
+  const data = await esSearch('persons', {
+    size: 0,
+    aggs: Object.fromEntries(fields.map((field) => [field, { terms: { field: `${field}.tree`, include, size: 5_000 } }])),
+  });
+  const used = new Map<string, number>();
+  for (const field of fields) {
+    for (const bucket of data.aggregations?.[field]?.buckets ?? []) {
+      const leaf = localId(String(bucket.key).split('|').at(-1) ?? '');
+      used.set(leaf, Math.max(used.get(leaf) ?? 0, Number(bucket.doc_count)));
+    }
+  }
+  return used;
 }
 
 const NAMED_INDEX: Partial<Record<Chip['fieldKey'], IndexKey>> = {
@@ -144,19 +194,45 @@ export async function resolveChips(chips: Chip[]): Promise<Resolution[]> {
         return;
       }
 
+      if (chip.fieldKey === 'language') {
+        const code = languageCode(chip.value);
+        notes.push({ field: 'language', input: chip.value, resolvedTo: `${code} (${languageName(code)})`, method: 'language of the document (ISO 639-3 code in the index); a document can have several' });
+        return;
+      }
+
+      if (chip.fieldKey === 'settlement') {
+        notes.push({ field: 'settlement', input: chip.value, resolvedTo: settlementParts(chip.value).join(' | '), method: 'place of writing by name (exact, any case); a document sent from more than one settlement ("Batavia,Surat") is found by each of them' });
+        return;
+      }
+
       if (['role', 'profession', 'concept', 'documenttype'].includes(chip.fieldKey)) {
-        if (parsed?.kind === 'thesaurus') {
-          chip.id = parsed.id;
-          notes.push({ field: chip.fieldKey, input: chip.value, resolvedTo: parsed.id, method: 'thesaurus concept id' });
+        let resolved: { id: string; label?: string; method: string } | null = null;
+        if (parsed?.kind === 'thesaurus') resolved = { id: parsed.id, method: 'thesaurus concept id' };
+        else {
+          // A label can be in several vocabularies ("military occupations" in Occupations and in a
+          // glossary): take the most used, and say which others there are. concepts.ts imports
+          // this module, hence the import here.
+          const { resolveConceptInput } = await import('./concepts.ts');
+          const concept = await resolveConceptInput(chip.value).catch(() => null);
+          if (concept) {
+            const others = concept.alternatives?.length ? `; other concepts with this label: ${concept.alternatives.map((a) => `${a.label} (${a.id}${a.vocabulary ? `, ${a.vocabulary}` : ''})`).join(', ')}` : '';
+            resolved = { id: concept.id, label: concept.label, method: `${concept.method}${others}` };
+          }
+        }
+        if (!resolved) {
+          notes.push({ field: chip.fieldKey, input: chip.value, method: 'no thesaurus concept found for this label' });
           return;
         }
-        const concept = await resolveConcept(chip.value);
-        if (concept) {
-          chip.id = concept.id;
-          notes.push({ field: chip.fieldKey, input: chip.value, resolvedTo: `${concept.label} (${concept.id})`, method: 'label looked up in the thesaurus; verify this is the intended concept' });
-        } else {
-          notes.push({ field: chip.fieldKey, input: chip.value, method: 'no thesaurus concept found for this label' });
+        chip.id = resolved.id;
+        let method = resolved.method;
+        if (chip.fieldKey === 'profession' || chip.fieldKey === 'concept') {
+          const family = await conceptFamily(resolved.id);
+          chip.ids = family.ids;
+          method += `; person mentions tagged with it or with one of the ${family.below} concepts below it in the thesaurus`;
+          if (family.left_out) method += ` (${family.left_out} of them, least used by person records, left out: too many for one search; pick a narrower concept to search them)`;
         }
+        if (chip.fieldKey === 'documenttype') method += '; narrower document types included';
+        notes.push({ field: chip.fieldKey, input: chip.value, resolvedTo: resolved.label ? `${resolved.label} (${resolved.id})` : resolved.id, method });
       }
     }),
   );

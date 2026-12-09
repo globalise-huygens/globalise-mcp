@@ -2,8 +2,9 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
 import { parseAnnotated, plainText, renderSegments, summariseEntities, type TextFormat } from '../globalise/annotatedText.ts';
+import { DATE_BEGIN, DATE_END, languageName, settlementParts } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
-import { documentScanIds, parseId, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
+import { documentScanIds, localId, parseId, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
 import { placeGraph } from '../globalise/places.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { locateInText, locateQuote, scanTranscription } from '../globalise/scan.ts';
@@ -29,7 +30,7 @@ export function registerGetDocument(server: McpServer) {
     {
       title: 'Read a VOC document',
       description:
-        'Returns one document: metadata (title, date, place of writing, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of tagged places, roles and annotation types, and its scans with viewer links, and the English machine translation of its pages (translation=pages). With locate_quote, finds the passage in the text and the scan(s) it is on, so it can be checked with get_scan, and gives a viewer link that opens the document at that passage with it highlighted.',
+        'Returns one document: metadata (title, date, place of writing, document types, languages, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of tagged places, roles and annotation types, and its scans with viewer links, and the English machine translation of its pages (translation=pages). With locate_quote, finds the passage in the text and the scan(s) it is on, so it can be checked with get_scan, and gives a viewer link that opens the document at that passage with it highlighted.',
       inputSchema: {
         document_id: z.string().describe('Document id (e.g. NL-HaNA_1.04.02_1968_0347-0350) or its URI.'),
         text_format: z.enum(['plain', 'inline', 'none']).default('plain'),
@@ -45,7 +46,8 @@ export function registerGetDocument(server: McpServer) {
       const parsed = parseId(args.document_id);
       if (!parsed || parsed.kind !== 'document') throw new Error(`Not a document id: ${args.document_id} (expected e.g. NL-HaNA_1.04.02_1968_0347-0350)`);
 
-      const data = await esSearch<Record<string, any>>('documents', { size: 1, query: { term: { identifier: parsed.id } } });
+      // The key of a document in the index is its bare name (identifier is stored, not indexed).
+      const data = await esSearch<Record<string, any>>('documents', { size: 1, _source: { excludes: ['translation'] }, query: { ids: { values: [parsed.id] } } });
       const hit = data.hits.hits[0];
       if (!hit) throw new Error(`Document ${parsed.id} is not in the documents index (it may have been re-segmented; try search_documents with inventory:${parsed.id.split('_')[2]}).`);
       const s = hit._source;
@@ -58,9 +60,11 @@ export function registerGetDocument(server: McpServer) {
       const text = full.slice(offset, offset + maxChars);
 
       const entities = summariseEntities(segments, 30);
+      const typeIds = (Array.isArray(s.type) ? s.type : s.type ? [s.type] : []).map((uri: unknown) => parseId(String(uri))?.id ?? localId(String(uri)));
+      const languages = (Array.isArray(s.language) ? s.language : s.language ? [s.language] : []).map(String);
       const [placeLabels, roleLabels] = await Promise.all([
         preferredPlaceLabels(entities.places.map((p) => p.placeId)),
-        conceptLabels(entities.roles.map((r) => r.conceptId)),
+        conceptLabels([...entities.roles.map((r) => r.conceptId), ...typeIds]),
       ]);
 
       const scanIds = documentScanIds(parsed.id);
@@ -71,8 +75,10 @@ export function registerGetDocument(server: McpServer) {
         document_id: parsed.id,
         uri: parsed.uri,
         title: s.title,
-        date: { start: s.startDate, end: s.endDate },
-        settlement: s.settlement || null,
+        date: { start: s[DATE_BEGIN], end: s[DATE_END] },
+        settlement: settlementParts(s.settlement).join(', ') || null,
+        ...(typeIds.length ? { document_types: typeIds.map((id: string) => ({ id, label: roleLabels.get(id) ?? id })) } : {}),
+        ...(languages.length ? { languages: languages.map((code: string) => ({ code, name: languageName(code) })) } : {}),
         inventory: s.inventoryNumber,
         archive_path: s.archiveDescription,
         viewer_url: viewerUrlForDocument(parsed.id),
@@ -94,13 +100,15 @@ export function registerGetDocument(server: McpServer) {
           roles: entities.roles.map((r) => ({ ...r, label: roleLabels.get(r.conceptId) ?? null })),
           person_names: entities.personNames,
           annotation_type_counts: entities.annotationTypes,
+          ...(Object.keys(entities.otherTokens).length ? { other_annotation_tokens: entities.otherTokens } : {}),
+          counting: 'mentions = runs of tagged words (the index tags every word of a name by itself)',
         },
         scans: {
           count: scanIds.length,
           items: scanIds.slice(0, 50).map((id) => ({ scan_id: id, viewer_url: viewerUrlForScan(id) })),
           ...(scanIds.length > 50 ? { note: `${scanIds.length - 50} more scans follow the same numbering.` } : {}),
         },
-        provenance: provenance([`${config.searchBase}/documents/_search`, uriFor('document', parsed.id)], [CAVEATS.translation, CAVEATS.htr, CAVEATS.annotations, CAVEATS.documents, CAVEATS.verify], [hit._index]),
+        provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`, uriFor('document', parsed.id)], [CAVEATS.translation, CAVEATS.htr, CAVEATS.annotations, CAVEATS.documents, CAVEATS.verify], [hit._index]),
       });
     }),
   );

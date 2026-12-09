@@ -3,11 +3,12 @@ import { z } from 'zod';
 import { config } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
+import { countParts, DATE_BEGIN, languageName } from '../globalise/documentFields.ts';
 import { hasRegion, placeCountsInResult, placeGraph, regionOf, type PlaceNode } from '../globalise/places.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
-const DIMENSIONS = ['decade', 'year', 'settlement', 'place', 'document_type', 'profession', 'archive_series'] as const;
+const DIMENSIONS = ['decade', 'year', 'settlement', 'language', 'place', 'document_type', 'profession', 'archive_series'] as const;
 type Dimension = (typeof DIMENSIONS)[number];
 
 type Args = DocumentFilterArgs & { dimensions?: Dimension[]; top?: number; archive_depth?: number };
@@ -15,8 +16,10 @@ type Args = DocumentFilterArgs & { dimensions?: Dimension[]; top?: number; archi
 function aggsFor(dimensions: Dimension[], top: number, archiveDepth: number): Record<string, unknown> {
   const aggs: Record<string, unknown> = {};
   for (const dim of dimensions) {
-    if (dim === 'decade' || dim === 'year') aggs.years = { date_histogram: { field: 'startDate', calendar_interval: 'year', min_doc_count: 1 } };
-    if (dim === 'settlement') aggs.settlement = { terms: { field: 'settlement', size: top, missing: '' } };
+    if (dim === 'decade' || dim === 'year') aggs.years = { date_histogram: { field: DATE_BEGIN, calendar_interval: 'year', min_doc_count: 1 } };
+    // All values: a document from several settlements has them joined ("Batavia,Surat"), counted per part below.
+    if (dim === 'settlement') aggs.settlement = { terms: { field: 'settlement', size: 2000, missing: '' } };
+    if (dim === 'language') aggs.language = { terms: { field: 'language', size: 200, missing: '' } };
     if (dim === 'document_type') aggs.document_type = { terms: { field: 'documentTypeIdPaths.tree', size: top } };
     // Skip the broadest levels of the profession hierarchy ("Beroepen" tells nobody much).
     if (dim === 'profession') aggs.profession = { terms: { field: 'professionIdPaths.tree', size: top, include: '([^|]+\\|){2,}[^|]+' } };
@@ -46,10 +49,10 @@ export function registerAnalyzeDistribution(server: McpServer) {
     {
       title: 'Analyse how results are distributed',
       description:
-        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types, professions and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
+        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, languages, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types, professions and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
       inputSchema: {
         ...documentFilterShape,
-        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(7).default(['decade', 'settlement']),
+        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(8).default(['decade', 'settlement']),
         top: z.number().int().min(3).max(50).default(15).describe('Buckets per dimension (time dimensions are always complete).'),
         archive_depth: z.number().int().min(2).max(7).default(5).describe('Level in the archive hierarchy for archive_series (5 = series such as "Overgekomen brieven en papieren"; 7 ≈ inventory).'),
       },
@@ -98,9 +101,25 @@ export function registerAnalyzeDistribution(server: McpServer) {
       if (dimensions.includes('place')) out.place = await placeDistribution(built.query, args, top);
 
       if (dimensions.includes('settlement')) {
-        out.settlement = (r.settlement?.buckets ?? []).map((b: any) => {
-          const corpusN = corpusCount('settlement_all', b.key) || corpusCount('settlement', b.key);
-          return { key: b.key, label: b.key || '(no settlement recorded)', count: b.doc_count, corpus_count: corpusN, per_1000_corpus_documents: rate(b.doc_count, corpusN) } satisfies Bucket;
+        const parts = (buckets: any[]) => {
+          const counted = (buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) }));
+          const none = counted.filter((c) => !c.value.trim()).reduce((sum, c) => sum + c.count, 0);
+          return [...countParts(counted), ...(none ? [{ value: '', count: none }] : [])];
+        };
+        const corpusParts = new Map(parts(c.settlement_all?.buckets ?? c.settlement?.buckets).map((p) => [p.value, p.count]));
+        out.settlement = parts(r.settlement?.buckets)
+          .sort((a, b) => b.count - a.count)
+          .slice(0, top)
+          .map((p) => {
+            const corpusN = corpusParts.get(p.value) ?? 0;
+            return { key: p.value, label: p.value || '(no settlement recorded)', count: p.count, corpus_count: corpusN, per_1000_corpus_documents: rate(p.count, corpusN) } satisfies Bucket;
+          });
+      }
+
+      if (dimensions.includes('language')) {
+        out.language = (r.language?.buckets ?? []).slice(0, top).map((b: any) => {
+          const corpusN = corpusCount('language_all', b.key) || corpusCount('language', b.key);
+          return { key: b.key, label: b.key ? languageName(String(b.key)) : '(no language recorded)', count: b.doc_count, corpus_count: corpusN, per_1000_corpus_documents: rate(b.doc_count, corpusN) } satisfies Bucket;
         });
       }
 
@@ -131,6 +150,13 @@ export function registerAnalyzeDistribution(server: McpServer) {
         });
       }
 
+      const notes: string[] = [];
+      if (dimensions.includes('profession') && !(c.profession?.buckets ?? []).length) {
+        notes.push('profession: the current documents index has no document-level professions (professionIdPaths is empty), so this dimension is empty. Count a profession in the text with search_documents or count_mentions and profession:<concept>.');
+      }
+      if (dimensions.includes('settlement')) notes.push('settlement: a document sent from more than one settlement counts for each of them.');
+      if (dimensions.includes('language')) notes.push('language: a document can have more than one language and then counts for each.');
+
       const matched = result.hits.total.value;
       const corpusTotal = corpus.hits.total.value;
       return json({
@@ -141,9 +167,10 @@ export function registerAnalyzeDistribution(server: McpServer) {
         query_interpretation: built.resolutions,
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         distributions: out,
+        ...(notes.length ? { notes } : {}),
         how_to_read:
           'count = matching documents in the bucket; corpus_count = all documents in that bucket (for place: all documents mentioning that place); per_1000_corpus_documents normalises for coverage. Small corpus_counts make rates unstable. Documents are counted by their start date.',
-        provenance: provenance([`${config.searchBase}/documents/_search`], [...built.caveats, CAVEATS.coverage], [await indexVersion('documents')]),
+        provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`], [...built.caveats, CAVEATS.coverage], [await indexVersion('documents')]),
       });
     }),
   );
