@@ -457,13 +457,15 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     const back = el('button', '← All places', 'link'); back.onclick = () => { selected = null; draw(); renderList(); };
     body.append(back, el('h3', p.label));
     if (p.also_recorded_as && p.also_recorded_as.length) body.append(el('div', 'Also recorded as: ' + p.also_recorded_as.join(', '), 'note'));
-    body.append(el('div', p.id + (p.part_of && p.part_of.length ? ' · part of ' + p.part_of.join(', ') : ''), 'note'),
-      el('div', p.documents + ' matching documents · ' + p.per_1000_corpus_documents + ' per 1000 of the ' + p.corpus_documents + ' documents that mention it'));
+    body.append(el('div', (p.place_record || p.id) + (p.part_of && p.part_of.length ? ' · part of ' + p.part_of.join(', ') : ''), 'note'),
+      el('div', p.documents + ' matching documents · ' + p.per_1000_corpus_documents + ' per 1000 of the ' + p.corpus_documents + ' documents ' + (p.settlement ? 'sent from it' : 'that mention it')));
     const list = el('div', 'Loading documents…', 'note');
     body.append(list);
     reportSize();
     const filters = Object.assign({}, data.filters || {});
-    filters.entities = [...(filters.entities || []), p.id].slice(0, 10);
+    // A place of writing is searched as the settlement, a place mentioned as an entity.
+    if (p.settlement) filters.settlement = p.settlement;
+    else filters.entities = [...(filters.entities || []), p.id].slice(0, 10);
     try {
       const result = await request('tools/call', { name: 'search_documents', arguments: { ...filters, page_size: 8, snippets_per_document: 1, snippet_format: 'plain', places_per_document: 0, count_mentions: false } });
       if (result && result.isError) throw { message: (result.content && result.content[0] && result.content[0].text) || 'error' };
@@ -504,7 +506,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     $('summary').textContent = data.matching_documents + ' documents · ' + points.length + ' places';
     resize(); fit(); draw(); renderList();
     const idx = data.provenance && data.provenance.index_versions ? ' · ' + data.provenance.index_versions.join(', ') : '';
-    status('Places linked automatically in the transcriptions; counts are documents' + idx);
+    status((data.points === 'places_of_writing' ? 'Places of writing (settlements) of the documents' : 'Places linked automatically in the transcriptions') + '; counts are documents' + idx);
     reportSize();
   }
 

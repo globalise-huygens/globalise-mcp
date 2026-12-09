@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
-import { variantsFor } from '../globalise/lookup.ts';
+import { conceptFamily, variantsFor } from '../globalise/lookup.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
 import { manifestUri, objectCardUrl, parseId, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
 import { recordProperty, summariseRecord } from '../globalise/linkedart.ts';
@@ -99,9 +99,11 @@ async function usageFor(kind: string, id: string, names: string[]): Promise<Reco
     };
   }
   if (kind === 'thesaurus') {
+    // Person words tagged with the concept or one below it (the document-level paths of professions are empty in the index of 9 December 2026).
+    const family = await conceptFamily(id).catch(() => ({ ids: [id], below: 0, left_out: 0 }));
     const responses = await esMsearch([
       { index: 'documents', body: countBody({ term: { annotatedText: `personId:${id}` } }) },
-      { index: 'documents', body: countBody({ match_phrase: { professionIdPaths: id } }) },
+      { index: 'documents', body: countBody({ bool: { should: [{ terms: { annotatedText: family.ids.map((c) => `personId:${c}`) } }, { match_phrase: { professionIdPaths: id } }], minimum_should_match: 1 } }) },
       { index: 'documents', body: countBody({ match_phrase: { documentTypeIdPaths: id } }) },
       { index: 'persons', body: countBody(conceptClause('personOccupation', id)) },
       { index: 'persons', body: countBody(conceptClause('personStatus', id)) },
@@ -113,7 +115,8 @@ async function usageFor(kind: string, id: string, names: string[]): Promise<Reco
     const [role, profession, doctype, occupation, status, identity, below, places, ships] = responses.map(countOf);
     return {
       documents_with_role_tag: role,
-      documents_with_profession: profession,
+      documents_with_role_tag_or_one_below_it: profession,
+      ...(family.left_out ? { role_tag_note: `${family.left_out} of the ${family.below} concepts below it (least used by persons) are left out of that count: too many for one search.` } : {}),
       documents_of_this_type: doctype,
       persons_with_occupation: occupation,
       persons_with_status: status,
@@ -140,9 +143,9 @@ async function inventorySummary(inventory: string) {
     inventoryInfo(inventory),
     esSearch<Record<string, any>>('documents', {
       size: 200,
-      _source: ['identifier', 'title', 'startDate', 'endDate', 'scanCount', 'settlement', 'archiveDescription'],
+      _source: ['identifier', 'title', 'dateBegin', 'dateEnd', 'scanCount', 'settlement', 'archiveDescription'],
       query: { term: { inventoryNumber: inventory } },
-      sort: [{ startDate: 'asc' }],
+      sort: [{ dateBegin: 'asc' }],
       track_total_hits: true,
     }),
   ]);
@@ -159,11 +162,11 @@ async function inventorySummary(inventory: string) {
     documents: docs.hits.hits.map((h) => ({
       document_id: h._source.identifier,
       title: h._source.title,
-      date: h._source.startDate === h._source.endDate ? h._source.startDate : `${h._source.startDate} / ${h._source.endDate}`,
+      date: h._source.dateBegin === h._source.dateEnd ? h._source.dateBegin : `${h._source.dateBegin} / ${h._source.dateEnd}`,
       scans: h._source.scanCount,
       settlement: h._source.settlement || null,
     })),
-    provenance: provenance([manifestUri(inventory), `${config.searchBase}/documents/_search`], [CAVEATS.documents], [await indexVersion('documents')]),
+    provenance: provenance([manifestUri(inventory), `${config.searchBase}/${config.documentsIndex}/_search`], [CAVEATS.documents], [await indexVersion('documents')]),
     uri: uriFor('inventory', inventory),
   };
 }

@@ -53,6 +53,22 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
       : `url differs from the portal's own: ${r.search_on_globalise_nl?.url}`],
   ['search_documents', { query: 'peper', settlement: 'Malabar', year_from: 1700, year_to: 1710, page_size: 2, sort: 'date_asc' }, documentsLink({ text: 'peper settlement:Malabar year:1700-1710' })],
   ['search_documents', { entities: ['gzm_ship0511'], page_size: 2 }, documentsLink({ pills: ['@{ship|ship%3Agzm_ship0511|'] })],
+  // The documents index of 9 December 2026: the translation, languages, joined settlements, document types, narrower occupations.
+  ['search_documents', { query: 'translation:((pepper cloves)~5) place:GLOB2_894', page_size: 3, snippets_per_document: 2 }, (r) =>
+    documentsLink({ text: 'translation:((pepper cloves)~5)' })(r) ??
+    (!r.results?.some((d: any) => d.translation_snippets?.some((t: any) => /«/.test(t.text))) ? 'no marked translation snippet' : null) ??
+    (!r.results?.some((d: any) => d.translation_snippets?.some((t: any) => String(t.viewer_url ?? '').endsWith('?view=translation'))) ? 'no translation snippet placed on its scan' : null)],
+  ['search_documents', { query: 'doctype:letter settlement:Ternate slav*', page_size: 2 }, (r) =>
+    (typeof r.total === 'number' && r.total > 0) || String(r.total).endsWith('+') ? (r.results?.[0]?.document_types?.length ? null : 'no document_types') : `no letters from Ternate: ${r.total}`],
+  ['search_documents', { query: 'compagnie', language: 'French', settlement: 'Jambi', page_size: 1, count_mentions: false }, documentsLink({ text: 'language:French' })],
+  ['search_documents', { query: 'profession:"military occupations" batavia', page_size: 1, snippets_per_document: 1 }, (r) =>
+    (r.query_interpretation ?? []).some((q: any) => /concepts below it/.test(q.method ?? '')) ? null : 'profession not expanded to narrower concepts'],
+  ['count_mentions', { entities: ['GLOB_479'], year_from: 1700, year_to: 1705, top_documents: 2 }],
+  ['analyze_distribution', { query: 'slaven', dimensions: ['settlement', 'language'], top: 5 }, (r) =>
+    (r.distributions?.language?.[0]?.label === 'Dutch' ? null : `first language is not Dutch: ${JSON.stringify(r.distributions?.language?.[0])}`)],
+  ['map_documents', { query: 'peper', points: 'places_of_writing' }, (r) => (r.places?.length > 5 && r.places[0].settlement ? null : 'no places of writing on the map')],
+  ['corpus_statistics', { annotation_tokens: true, sample_size: 50 }, (r) =>
+    (r.annotation_tokens?.keys ?? []).some((k: any) => k.key === 'ner') ? null : `no ner tokens: ${JSON.stringify(r.annotation_tokens)?.slice(0, 200)}`],
   ['analyze_distribution', { query: 'annotation:Attack', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:Attack' })],
   ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
   ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }],

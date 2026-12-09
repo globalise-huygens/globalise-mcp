@@ -12,6 +12,7 @@ import { config } from '../config.ts';
 import { conceptLabels } from './concepts.ts';
 import { esId, localId, type EntityKind } from './ids.ts';
 import { labelsFor } from './lookup.ts';
+import { annotationTypesOf, isRawToken, languageCode, languageName } from './documentFields.ts';
 import { canonicalAnnotationType, type Chip, type FieldKey, type Node, type ProxItem } from './query.ts';
 
 export interface Pill {
@@ -113,14 +114,28 @@ class Builder {
         return [{ text: `${field}:${quoteValue(value)}` }];
       }
       case 'annotation': {
-        const type = canonicalAnnotationType(value) ?? value;
-        if (type in ENTITY_TYPES) {
+        // A token as the index writes it: the portal reads placeId:, personId: and type: (its earlier fields).
+        if (isRawToken(value)) {
+          if (/^(placeId|personId):/.test(value.trim())) return [{ text: value.trim() }];
+          this.notInLink.push(`annotation:${value}: the portal has no field for this token; the link searches without it`);
+          return [];
+        }
+        const type = canonicalAnnotationType(value);
+        if (type && type in ENTITY_TYPES) {
           const field = ENTITY_TYPES[type];
           if (field) return [{ text: field }];
           this.notInLink.push(`annotation:${value}: the portal has no field for this type of annotation; the link searches without it`);
           return [];
         }
-        return [{ text: `event:${quoteValue(type)}` }];
+        // event: takes an event type by its name or label, and a category by its label, as the MCP does.
+        if (type || annotationTypesOf(value)) return [{ text: `event:${quoteValue(type ?? value)}` }];
+        return [{ text: `event:${quoteValue(value)}` }];
+      }
+      case 'language': {
+        // The portal reads a language by its English name or its code.
+        const code = languageCode(value);
+        const name = languageName(code);
+        return [{ text: `language:${quoteValue(languageCode(name) === code ? name : code)}` }];
       }
       default:
         return [{ text: `${fieldKey}:${quoteValue(value)}` }];
@@ -157,6 +172,13 @@ class Builder {
           return items[0] ?? [];
         }
         return [{ text: '(' }, ...join(items, ' '), { text: `)~${node.slop}` }];
+      }
+      case 'translation': {
+        // The portal searches translation:( … ) as the MCP does; what is inside is plain text there.
+        const inner = node.inner ? this.node(node.inner, false, true) : [];
+        const text = inner.map((part) => ('text' in part ? part.text : '')).join('');
+        if (inner.some((part) => 'pill' in part)) this.notInLink.push('picked records inside translation:( … ): the translation has no annotations, so they are left out of it');
+        return text.trim() ? [{ text: `translation:(${text.trim()})` }] : [];
       }
       case 'not': {
         const inner = this.node(node.inner, false, false);

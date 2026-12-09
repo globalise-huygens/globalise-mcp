@@ -15,11 +15,11 @@ in input).
 | Tool | Purpose |
 | --- | --- |
 | `globalise_about` | Built-in documentation: data model, limitations and bias, query syntax, research workflow |
-| `search_documents` | Full-text and structured search (entities by id, roles, event types, dates, settlement, inventory, document type, proximity, **geographic region**) with highlighted snippets, the linked places of each document (with coordinates; optional GeoJSON) and viewer links |
-| `analyze_distribution` | Spread of a result set over decades, settlements, places mentioned, document types, professions, archive series, **normalised against the whole corpus** |
-| `map_documents` | The places mentioned in a result set on a **globe / map** (MCP App: Equal Earth or orthographic, drag, zoom, click a place to list its documents); coordinates, counts and rates per 1000 for clients without apps |
+| `search_documents` | Full-text and structured search (entities by id, roles, occupations with those below them, event types and categories, any annotation token, dates, settlement, language, inventory, document type, proximity, **geographic region**), and in the **English translation** (`translation:( … )`), with highlighted snippets of both (each translation snippet with its scan), document types, languages, the linked places of each document (with coordinates; optional GeoJSON) and viewer links |
+| `analyze_distribution` | Spread of a result set over decades, settlements, languages, places mentioned, document types, professions, archive series, **normalised against the whole corpus** |
+| `map_documents` | The places mentioned in a result set, or its places of writing, on a **globe / map** (MCP App: Equal Earth or orthographic, drag, zoom, click a place to list its documents); coordinates, counts and rates per 1000 for clients without apps |
 | `count_mentions` | Total occurrences of the search terms (not documents): spellings matched, mentions per decade normalised by corpus size, top documents; exact up to 500–2,000 documents, otherwise a sample estimate with a 95% interval |
-| `corpus_statistics` | Live overview figures: documents, scans, inventories, records per kind of reference data, documents with tags/linked places, optional mention estimates |
+| `corpus_statistics` | Live overview figures: documents, scans, inventories, places of writing, languages, translations, records per kind of reference data, documents with tags/linked places, the kinds of tokens in the annotated text, optional mention estimates |
 | `search_reference_data` | Find persons, places, ships, organisations, polities, concepts and currency/unit conversions by any spelling and/or by classification, place (including places within it) and period, with dates, places, types and corpus mention counts |
 | `explore_places` | Place geography: coordinates, part-of chains, contained, overlapping and nearby places; or every place in a region (within a place, bounding box, radius), with document counts |
 | `browse_concepts` | The thesaurus as a tree: vocabularies, concepts, every path from a top concept, broader/narrower, with usage counts for persons and documents |
@@ -38,15 +38,48 @@ hours (`src/globalise/places.ts`).
 The object indices (`person-objects`, `place-objects`, `ship-objects`, `organization-objects`,
 `polity-objects`, `thesaurus-objects`, `conversion-objects`) share one shape, described in
 `src/globalise/records.ts`: keys are `<kind>:<id>`, and places and classifications are paths with a
-`.tree` subfield, so a place or concept matches everything below it. The `documents` index is still
-the build of 5 November 2026 (bare ids, ids on the old host); `get_document` looks documents up by
-`identifier` so that it keeps working when it is rebuilt.
+`.tree` subfield, so a place or concept matches everything below it.
+
+**The documents index** is `annotated-documents.2026.12.09` (`GLOBALISE_DOCUMENTS_INDEX`), as in the
+portal (globalise-research-portal-experimental PRs #63 and #65). The alias `documents` stays on the
+index before it until the portal moves it; a next version of the same structure needs only the
+variable, and `documents` once the alias has moved. What the index has and how it writes it is in
+`src/globalise/documentFields.ts`:
+
+- Annotations are tokens on **every tagged word**: `ner:Place` for a thing, `event:Payment` for an
+  event, `placeId:`, `personId:` (was `type:` at the first word of a span). Runs of words with the
+  same tags are joined into one mention for display, viewer links and counts (`mergeRuns`,
+  `tallyFragments`); a tagged phrase is one that contains a tagged word (`span_containing`). Token
+  keys the code does not know are kept and shown (`[word]{Place eventClass:Arriving}`), can be
+  searched as `annotation:<key>:<value>`, and are listed by `corpus_statistics` with
+  `annotation_tokens: true`: a newer index with more tokens per word is announced.
+- `event:` / `annotation:` take an event type by name or by its English or Dutch label, and the
+  seven event categories (all their types), as the portal does.
+- `translation`: the English machine translation of the whole document, searched with
+  `translation:( … )` (standard analyzer: no stemming). Its snippets are marked only in the first
+  999,999 characters (the highlighter fails a part of the index for a longer text) and placed on
+  their scan through the page translations of the document record.
+- `language` (ISO 639-3, by English name or code: `language:French`), `dateBegin`/`dateEnd`.
+- `settlement` joins the settlements of a document sent from more than one (`Batavia,Surat`): a
+  settlement is found in, and counted with, every value it is part of. `src/data/settlementPlaces.ts`
+  (copied from the portal) has the place record of each, for maps and for regions as place of
+  writing.
+- `professionIdPaths` is empty: `profession:` and `concept:` search the role concepts on person
+  words, with every concept below the one asked for in the thesaurus (at most 350 in one search;
+  a larger group keeps those most used by person records, and says so).
+- `documentTypeIdPaths` is filled for most documents; document types are shown by their labels.
+
+**Request size.** The search server answers 500 for request bodies over about 10.5 KB. Bodies over
+4 KB are sent gzipped (which it accepts), lists of ids are split into requests that fit
+(`batchesThatFit`), and a request that is still too large is not sent but fails with a message
+(`GLOBALISE_MAX_REQUEST_BYTES`). An answer that a part of the index did not give (`_shards.failed`)
+is an error, not a result.
 
 The server also exposes the documentation as MCP resources (`globalise://docs/…`) and a
 `research_question` prompt.
 
 **Transparency.** Every tool response includes a `provenance` block: the endpoints queried, the
-dated index version (e.g. `annotated-documents.2026.11.05`) and the caveats that apply to that
+dated index version (e.g. `annotated-documents.2026.12.09`) and the caveats that apply to that
 particular query, such as "names matched by spelling, not id". Responses also include a
 `query_interpretation` showing how typed names were resolved to ids. The server instructions and
 `globalise_about` (topic `workflow`) require the assistant to state how certain each finding is and
@@ -76,8 +109,8 @@ mention of their kind. See `src/globalise/portalSearch.ts`.
 (`part[].carries.referred_to_by`, classified `aat:300027389`), made by a language model from the
 machine transcription. `get_scan` and `get_document` return them with the model that made each one
 and a viewer link with `?view=translation`. They are labelled as unchecked machine translations,
-and the assistant is told to quote the Dutch. They are not in the search index yet, so they cannot
-be searched (`src/globalise/translations.ts`).
+and the assistant is told to quote the Dutch. The documents index has the same translations as one
+text per document, which `translation:( … )` searches (`src/globalise/translations.ts`).
 
 ## Use it
 
@@ -158,7 +191,7 @@ Run it as its **own container** behind Traefik (see `Dockerfile`), not inside th
 - `search.globalise.nl` is publicly reachable already, so the MCP adds no new exposure. It does make
   heavy querying much easier, though.
 
-Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DATA_BASE`,
+Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DOCUMENTS_INDEX`, `GLOBALISE_MAX_REQUEST_BYTES`, `GLOBALISE_DATA_BASE`,
 `GLOBALISE_PORTAL_BASE`, `GLOBALISE_REQUEST_TIMEOUT_MS`, `GLOBALISE_MAX_CONCURRENT_UPSTREAM`,
 `GLOBALISE_CACHE_TTL_MS`, `GLOBALISE_RATE_LIMIT_PER_MINUTE`, `PORT`, `MCP_PATH`.
 
@@ -172,7 +205,7 @@ Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DATA_
 - Thesaurus URIs only resolve to JSON-LD with exactly `Accept: application/ld+json`. Any other
   Accept header, even one that includes it with a q-value, redirects to Skosmos HTML (404 for some
   concepts).
-- `documents.dateBucket` is empty. Person records label people "Person Identified by …"; names
+- Person records label people "Person Identified by …"; names
   are only in the index (`title`) and in `is_appellative_subject_of`. (`person-objects` has dates;
   the old `persons` index had none.)
 - Object indices, December 2026 build (also in DECISIONS.md 268–269 of the experimental portal):
@@ -182,8 +215,9 @@ Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DATA_
 
 ## Roadmap
 
-- Search the English translations once they are in the search index (the portal's `translation:` field).
-- Move to the rebuilt `documents` index (prefixed ids, new host) once it lands.
+- Use the event classes of the typology and the entity classes (commodity, ship type, …) once the
+  index has them as tokens; they are found already as `annotation:<key>:<value>`.
+- Back to the alias `documents` once it points at an index with this structure.
 - Embed the Globalise viewer in the chat via [MCP Apps](https://modelcontextprotocol.io) (`ui://`
   resources), for clients that support it.
 - Link named persons, ships and organisations by id once the annotations carry those ids.

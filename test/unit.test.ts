@@ -3,7 +3,10 @@ import { parseAnnotated, plainText, renderFragment, summariseEntities } from '..
 import { documentContainsScan, documentScanIds, esId, localId, parseId, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
 import { periodClause, yearSpan } from '../src/globalise/records.ts';
 import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts';
-import { buildDocumentQuery, collectChips, parse } from '../src/globalise/query.ts';
+import { buildDocumentQuery, buildHighlightQuery, buildTranslationHighlightQuery, collectChips, fieldsInTranslation, parse, searchesTranslation } from '../src/globalise/query.ts';
+import { annotationToken, annotationTypesOf, countParts, hasPart, languageCode, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
+import { batchesThatFit } from '../src/globalise/es.ts';
+import { bodyFits } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
 import { locateInText, locateQuote } from '../src/globalise/scan.ts';
@@ -83,7 +86,118 @@ describe('annotated text', () => {
   });
 });
 
+describe('annotated text of the index of 9 December 2026 (a token per word)', () => {
+  const words =
+    'van [Cabo](ner%3APlace&placeId%3AGLOB_479) [de](ner%3APlace&placeId%3AGLOB_479) [goede](ner%3APlace&placeId%3AGLOB_479) [Hoop](ner%3APlace&placeId%3AGLOB_479) door [Jan](ner%3APerson) [de](ner%3APerson) [la](ner%3APerson) [fontaine](ner%3APerson) [vergadert](event%3ASocialRelationStatus) [bandanis](ner%3APersistentItem&ner%3APlace&placeId%3AGLOB2_899&eventClass%3AArriving)';
+
+  it('merges the words of a name into one mention, and keeps tokens it does not know', () => {
+    const segments = parseAnnotated(words);
+    expect(plainText(segments)).toBe('van Cabo de goede Hoop door Jan de la fontaine vergadert bandanis');
+    const summary = summariseEntities(segments);
+    expect(summary.places).toEqual([
+      { placeId: 'GLOB_479', surfaces: ['Cabo de goede Hoop'], count: 1 },
+      { placeId: 'GLOB2_899', surfaces: ['bandanis'], count: 1 },
+    ]);
+    expect(summary.personNames).toEqual([{ surface: 'Jan de la fontaine', count: 1 }]);
+    expect(summary.annotationTypes).toMatchObject({ Place: 2, Person: 1, SocialRelationStatus: 1, PersistentItem: 1 });
+    expect(summary.otherTokens).toEqual({ 'eventClass:Arriving': 1 });
+    expect(renderFragment(words)).toContain('[Cabo de goede Hoop]{Place place:GLOB_479}');
+    expect(renderFragment(words)).toContain('[bandanis]{PersistentItem+Place place:GLOB2_899 eventClass:Arriving}');
+  });
+
+  it('counts a run of hits as one mention, also when a fragment boundary cuts it', () => {
+    const hit = (word: string) => `[${word}](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479)`;
+    const tally = tallyFragments([
+      `${hit('Cabo')} ${hit('de')} ${hit('goede')} ${hit('Hoop')}.`,
+      `en raad van ${hit('Cabo')}`,
+      `${hit('de')} ${hit('goede')} ${hit('hoop')} aan haar`,
+      `naar ${hit('Caab')} gesonden`,
+    ]);
+    expect(tally.total).toBe(3);
+    expect(tally.bySurface.get('cabo de goede hoop')).toBe(2);
+  });
+
+  it('gives a viewer query with the whole name, not its single words', () => {
+    const fragment = 'van [Cabo](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) [de](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) [Hoop](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) gesonden';
+    expect(viewerHitQuery([fragment])).toBe('"Cabo de Hoop"');
+  });
+});
+
+describe('fields of the documents index', () => {
+  it('writes annotation tokens and reads types, labels and categories', () => {
+    expect(annotationToken('Place')).toBe('ner:Place');
+    expect(annotationToken('Payment')).toBe('event:Payment');
+    expect(annotationTypesOf('betaling')?.types).toEqual(['Payment']);
+    expect(annotationTypesOf('Conflict & violence')?.types).toEqual(['Attack']);
+    expect(annotationTypesOf('Movement & transport')?.types).toEqual(['Voyage', 'Move', 'PhysicalLocativeStatus']);
+  });
+
+  it('reads languages by name or code', () => {
+    expect(languageCode('French')).toBe('fra');
+    expect(languageCode('NLD')).toBe('nld');
+    expect(languageName('nld')).toBe('Dutch');
+  });
+
+  it('splits joined settlements and counts each', () => {
+    expect(countParts([{ value: 'Batavia', count: 10 }, { value: 'Batavia,Surat', count: 2 }, { value: 'Surat', count: 1 }])).toEqual([
+      { value: 'Batavia', count: 12 },
+      { value: 'Surat', count: 3 },
+    ]);
+    expect(JSON.stringify(hasPart('settlement', 'Surat'))).toContain('"*,Surat"');
+    expect(settlementPlace('Batavia')).toBe('GLOB2_894_HUM_1');
+  });
+
+  it('splits requests to fit the search server', () => {
+    const ids = Array.from({ length: 2000 }, (_, i) => `id-${i.toString(36)}-${(i * 7919).toString(16)}`);
+    const batches = batchesThatFit(ids, (batch) => ({ terms: { annotatedText: batch.map((id) => `personId:${id}`) } }));
+    expect(batches.flat()).toEqual(ids);
+    expect(batches.length).toBeGreaterThan(1);
+    for (const batch of batches) expect(bodyFits(JSON.stringify({ terms: { annotatedText: batch.map((id) => `personId:${id}`) } }))).toBe(true);
+  });
+});
+
 describe('query language', () => {
+  it('searches annotation types, event categories and tokens as the index writes them', () => {
+    const query = (q: string) => JSON.stringify(buildDocumentQuery(parse(q), []));
+    expect(query('annotation:Place')).toContain('"term":{"annotatedText":"ner:Place"}');
+    expect(query('annotation:payment')).toContain('"event:Payment"');
+    expect(query('event:"Conflict & violence"')).toContain('"event:Attack"');
+    expect(query('annotation:eventClass:Arriving')).toContain('"term":{"annotatedText":"eventClass:Arriving"}');
+    expect(query('place:Batav*')).toContain('"span_containing"');
+  });
+
+  it('searches translation:( … ) in the translation, and marks it separately', () => {
+    const tree = parse('nagelen translation:((pepper cloves)~5 OR nutmeg) place:GLOB2_894');
+    expect(searchesTranslation(tree)).toBe(true);
+    collectChips(tree).forEach((chip) => (chip.id = chip.value));
+    expect(collectChips(tree).map((c) => c.fieldKey)).toEqual(['place']);
+    const query = JSON.stringify(buildDocumentQuery(tree, []));
+    expect(query).toContain('"span_term":{"translation":"pepper"}');
+    expect(query).toContain('"default_field":"translation"');
+    expect(query).toContain('"default_field":"annotatedText"');
+    expect(JSON.stringify(buildHighlightQuery(tree, []))).not.toContain('translation');
+    expect(JSON.stringify(buildTranslationHighlightQuery(tree))).toContain('"translation":"cloves"');
+    expect(fieldsInTranslation(parse('translation:(pepper place:X)'))).toEqual(['place:X']);
+    expect(JSON.stringify(buildDocumentQuery(parse('translation:*'), []))).toContain('"wildcard":{"translation":{"value":"*"}}');
+  });
+
+  it('finds a settlement in joined values, a language by name, a profession with the concepts below it', () => {
+    const query = (q: string, ids?: string[]) => {
+      const tree = parse(q);
+      collectChips(tree).forEach((chip) => {
+        chip.id = chip.value;
+        if (ids) chip.ids = ids;
+      });
+      return JSON.stringify(buildDocumentQuery(tree, []));
+    };
+    expect(query('settlement:Jambi')).toContain('"*,Jambi,*"');
+    expect(query('language:French')).toContain('"term":{"language":"fra"}');
+    const profession = query('profession:A', ['A', 'B']);
+    expect(profession).toContain('"terms":{"annotatedText":["personId:A","personId:B"]}');
+    expect(profession).toContain('"professionIdPaths":"A"');
+  });
+
+
   it('parses fields, booleans and proximity', () => {
     const tree = parse('(place:GLOB2_937 timmerman)~10 AND NOT peper year:1700-1710');
     expect(tree?.t).toBe('and');
@@ -105,7 +219,7 @@ describe('query language', () => {
 
   it('turns year ranges into overlapping date filters', () => {
     const query = JSON.stringify(buildDocumentQuery(parse('year:1700-1710'), []));
-    expect(query).toContain('"lte":"1710-12-31"');
+    expect(query).toContain('"dateBegin":{"lte":"1710-12-31"}');
     expect(query).toContain('"gte":"1700-01-01"');
   });
 });
@@ -258,8 +372,8 @@ describe('places', () => {
 
   it('reads linked places and their spellings from highlight fragments', () => {
     const fragments = [
-      '[Cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299)',
-      '[cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299)',
+      'van [Cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299) na',
+      'tot [cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299) en',
       '[Ceijlon](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_800) [Coopman](type%3APerson)',
     ];
     expect(placesInFragments(fragments)).toEqual([
@@ -328,6 +442,14 @@ describe('search on globalise.nl', () => {
     expect(link.url).toContain('&tab=persons');
     expect(link.not_in_link?.[0]).toMatch(/annotation:Dimension/);
     expect(link.differences?.[0]).toMatch(/spelling variants/);
+  });
+
+  it('writes the translation, languages and tokens as the portal reads them', async () => {
+    expect((await portalSearch({ tree: parse('translation:((pepper cloves)~5) nagelen') })).query).toBe('translation:((pepper cloves)~5) nagelen');
+    expect((await portalSearch({ tree: parse('language:fra') })).query).toBe('language:French');
+    const link = await portalSearch({ tree: parse('annotation:eventClass:Arriving schip') });
+    expect(link.query).toBe('schip');
+    expect(link.not_in_link?.[0]).toMatch(/eventClass/);
   });
 
   it('never leaves one term in a proximity group', async () => {

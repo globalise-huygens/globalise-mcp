@@ -147,11 +147,11 @@ export function registerGetScan(server: McpServer) {
 async function containingDocument(scanId: string, inventory: string) {
   const data = await esSearch<Record<string, any>>('documents', {
     size: 1000,
-    _source: ['identifier', 'title', 'startDate', 'endDate'],
+    _source: ['identifier', 'title', 'dateBegin', 'dateEnd'],
     query: { term: { inventoryNumber: inventory } },
   });
   const hit = data.hits.hits.find((h) => documentContainsScan(String(h._source.identifier), scanId));
   if (!hit) return null;
   const s = hit._source;
-  return { document_id: s.identifier, title: s.title, date: s.startDate === s.endDate ? s.startDate : `${s.startDate} / ${s.endDate}`, uri: uriFor('document', s.identifier) };
+  return { document_id: s.identifier, title: s.title, date: s.dateBegin === s.dateEnd ? s.dateBegin : `${s.dateBegin} / ${s.dateEnd}`, uri: uriFor('document', s.identifier) };
 }

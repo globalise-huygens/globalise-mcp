@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config, INDICES, type IndexKey } from '../config.ts';
 import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
+import { annotationToken } from '../globalise/documentFields.ts';
 import { localId, objectCardUrl, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { conceptLabels, resolveConceptInput } from '../globalise/concepts.ts';
@@ -73,7 +74,7 @@ async function attestedPlaceIds(text: string): Promise<Map<string, { surface: st
   const data = await esSearch('documents', {
     size: 25,
     _source: false,
-    query: { span_within: { big: { span_term: { annotatedText: 'type:Place' } }, little: { span_multi: { match: { wildcard: { annotatedText: { value: pattern } } } } } } },
+    query: { span_containing: { big: { span_multi: { match: { wildcard: { annotatedText: { value: pattern } } } } }, little: { span_term: { annotatedText: annotationToken('Place') } } } },
     highlight: { fields: { annotatedText: { type: 'annotated', number_of_fragments: 8, fragment_size: 80 } } },
   });
   const seen = new Map<string, { surface: string; seen: number }>();
