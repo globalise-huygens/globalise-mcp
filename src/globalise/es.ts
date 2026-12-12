@@ -31,27 +31,39 @@ export function failIfNotWhole<R extends { _shards?: EsResponse['_shards'] }>(re
   return response;
 }
 
-export async function esSearch<S = Record<string, unknown>>(index: IndexKey, body: Record<string, unknown>): Promise<EsResponse<S>> {
-  const url = `${config.searchBase}/${INDICES[index]}/_search`;
-  return failIfNotWhole(await fetchJson<EsResponse<S>>(url, { method: 'POST', body: JSON.stringify(body), contentType: 'application/json' }), url);
+/** `timeoutMs`: wait at most this long, for a request that an answer can do without. */
+export interface EsOptions {
+  timeoutMs?: number;
+}
+
+// An answer that a part of the index did not give is refused before it is kept: the next request asks again.
+const search = <S>(url: string, body: Record<string, unknown>, options: EsOptions = {}): Promise<EsResponse<S>> =>
+  fetchJson<EsResponse<S>>(url, { method: 'POST', body: JSON.stringify(body), contentType: 'application/json', timeoutMs: options.timeoutMs, check: (response) => void failIfNotWhole(response, url) });
+
+export function esSearch<S = Record<string, unknown>>(index: IndexKey, body: Record<string, unknown>, options?: EsOptions): Promise<EsResponse<S>> {
+  return search<S>(`${config.searchBase}/${INDICES[index]}/_search`, body, options);
 }
 
 /** One search over several indices (e.g. every object index with a `place` field). */
-export async function esSearchIndices<S = Record<string, unknown>>(indices: IndexKey[], body: Record<string, unknown>): Promise<EsResponse<S>> {
-  const url = `${config.searchBase}/${indices.map((index) => INDICES[index]).join(',')}/_search`;
-  return failIfNotWhole(await fetchJson<EsResponse<S>>(url, { method: 'POST', body: JSON.stringify(body), contentType: 'application/json' }), url);
+export function esSearchIndices<S = Record<string, unknown>>(indices: IndexKey[], body: Record<string, unknown>): Promise<EsResponse<S>> {
+  return search<S>(`${config.searchBase}/${indices.map((index) => INDICES[index]).join(',')}/_search`, body);
 }
 
 export async function esMsearch(searches: Array<{ index: IndexKey; body: Record<string, unknown> }>): Promise<Array<EsResponse | { error: unknown }>> {
   if (!searches.length) return [];
   const ndjson = `${searches.flatMap(({ index, body }) => [JSON.stringify({ index: INDICES[index] }), JSON.stringify(body)]).join('\n')}\n`;
+  // A response that a part of the index did not give is an error, as in esSearch.
+  const read = (response: EsResponse | { error: unknown }) => ('error' in response || !response._shards?.failed ? response : { error: response._shards.failures?.[0]?.reason?.reason ?? 'a part of the index failed' });
   const data = await fetchJson<{ responses: Array<EsResponse | { error: unknown }> }>(`${config.searchBase}/_msearch`, {
     method: 'POST',
     body: ndjson,
     contentType: 'application/x-ndjson',
+    // An answer with a search that failed is not kept: the next request asks again.
+    check: (answer) => {
+      if ((answer.responses ?? []).some((response) => 'error' in read(response))) return false;
+    },
   });
-  // A response that a part of the index did not give is an error, as in esSearch.
-  return (data.responses ?? []).map((response) => ('error' in response || !response._shards?.failed ? response : { error: response._shards.failures?.[0]?.reason?.reason ?? 'a part of the index failed' }));
+  return (data.responses ?? []).map(read);
 }
 
 export const countOf = (response: unknown): number => Number((response as EsResponse)?.hits?.total?.value ?? 0);

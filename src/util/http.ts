@@ -47,16 +47,31 @@ interface FetchJsonOptions {
   timeoutMs?: number;
 }
 
+interface FetchJsonCheck<T> {
+  /**
+   * Looks at an answer before it is kept: throws for one that is no answer (which then fails,
+   * and is asked again next time), or returns false for one that is used but not kept.
+   */
+  check?: (answer: T) => void | false;
+}
+
 /**
  * Fetches JSON from a Globalise service. Always asks for JSON-LD: the persistent identifiers
  * content-negotiate, and without this header thesaurus URIs redirect to an HTML page.
  */
-export async function fetchJson<T>(url: string, options: FetchJsonOptions = {}): Promise<T> {
+export async function fetchJson<T>(url: string, options: FetchJsonOptions & FetchJsonCheck<T> = {}): Promise<T> {
   const method = options.method ?? 'GET';
   const key = `${method} ${url} ${options.body ?? ''}`;
-  const load = () => upstream.run(() => doFetch<T>(url, method, options));
+  let keep = !options.noCache;
+  const load = async () => {
+    const answer = await upstream.run(() => doFetch<T>(url, method, options));
+    if (options.check?.(answer) === false) keep = false;
+    return answer;
+  };
   if (options.noCache) return load();
-  return cache.getOrCompute(key, load) as Promise<T>;
+  const answer = (await cache.getOrCompute(key, load)) as T;
+  if (!keep) cache.delete(key);
+  return answer;
 }
 
 async function doFetch<T>(url: string, method: string, options: FetchJsonOptions): Promise<T> {

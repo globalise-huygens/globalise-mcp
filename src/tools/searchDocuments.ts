@@ -39,6 +39,15 @@ const SORTS = {
 // read again (its places are indexed), the translation is: mark only its first 999,999 characters.
 const MAX_MARKED_TRANSLATION = 999_999;
 
+// What an answer can do without (the mentions and the places of each document, which read the
+// whole text of every document of the page) gets this long. A page with a document of hundreds
+// of scans can take longer: then the documents are returned without it, with a note.
+const SIDE_TIMEOUT_MS = 10_000;
+// Marking every mention in a document of this many scans or more takes the search server many
+// seconds (18 s for the places of a document of 916 scans, 0.1 s for one of 148): such a document
+// is returned without its mentions and places, and says so.
+const LARGE_DOCUMENT_SCANS = 300;
+
 /** The id of a concept given as its URI (the `type` of a document). */
 const conceptIdOf = (uri: string): string => parseId(uri)?.id ?? localId(uri);
 
@@ -125,28 +134,43 @@ export function registerSearchDocuments(server: McpServer) {
       const total = response.hits.total;
       const format = args.snippet_format ?? 'inline';
 
-      // Mentions per document on this page: one extra, light request (matching spans only).
-      const countMentions = args.count_mentions !== false && built.marksText && response.hits.hits.length;
-      const mentions = countMentions
-        ? await mentionsForDocuments(built.query, response.hits.hits.map((h) => h._source.id))
-        : new Map<string, MentionTally>();
-
-      // Linked places per document on this page: one extra request (only the place spans).
-      const placesPer = args.places_per_document ?? 10;
-      const [docPlaces, graph] = placesPer > 0 && response.hits.hits.length
-        ? await Promise.all([placesInDocuments(response.hits.hits.map((h) => h._source.id)), placeGraph().catch(() => null)])
-        : [new Map<string, DocumentPlace[]>(), null];
+      // What is added to the documents of the page, each in a request of its own. One that fails or
+      // takes too long is left out and named: the documents are the answer.
+      const isLarge = (s: DocSource) => (s.scanCount ?? 0) >= LARGE_DOCUMENT_SCANS;
+      const uris = response.hits.hits.filter((h) => !isLarge(h._source)).map((h) => h._source.id);
+      const leftOut: string[] = [];
+      const optional = <T>(what: string, load: Promise<T>, without: T): Promise<T> =>
+        load.catch((error: unknown) => {
+          leftOut.push(`${what} (${error instanceof Error ? error.message : String(error)})`);
+          return without;
+        });
+      const wantsMentions = args.count_mentions !== false && built.marksText && uris.length > 0;
+      const placesPer = response.hits.hits.length ? (args.places_per_document ?? 10) : 0;
+      const [mentions, docPlaces, graph, typeLabels, translated] = await Promise.all([
+        // Mentions per document: the words that the query marks.
+        wantsMentions
+          ? optional('the mentions per document: mentions and spellings are missing; count_mentions counts them', mentionsForDocuments(built.query, uris, { timeoutMs: SIDE_TIMEOUT_MS }).then((found) => found as Map<string, MentionTally> | null), null)
+          : null,
+        // Linked places per document: the words with a link to a place.
+        placesPer > 0
+          ? optional('the places per document: places are missing; get_document lists them for one document, or ask for fewer documents', placesInDocuments(uris, { timeoutMs: SIDE_TIMEOUT_MS }).then((found) => found as Map<string, DocumentPlace[]> | null), null)
+          : null,
+        placesPer > 0 ? placeGraph().catch(() => null) : null,
+        // The document types by their labels.
+        optional('the labels of the document types: they are given by id', conceptLabels(response.hits.hits.flatMap((hit) => asList(hit._source.type).map(conceptIdOf))), new Map<string, string>()),
+        // The snippets of the translation, each on the page of the document whose translation has it.
+        translationSnippets(response.hits.hits, leftOut),
+      ]);
+      const countMentions = mentions !== null;
       const searched = built.searchedPlaces;
-
-      // The document types by their labels, for the whole page at once.
-      const typeLabels = await conceptLabels(response.hits.hits.flatMap((hit) => asList(hit._source.type).map(conceptIdOf))).catch(() => new Map<string, string>());
-      // The snippets of the translation, each on the page of the document whose translation has it.
-      const translated = await translationSnippets(response.hits.hits);
+      // The viewer runs the search itself on the document, as the links of the portal's result list do, and
+      // marks what it finds. A region is no part of that search: then the words that were marked here.
+      const viewerQuery = built.hasRegion ? null : built.portal.query;
 
       const results = response.hits.hits.map((hit) => {
         const s = hit._source;
         const series = s.archiveDescription?.split(' • ');
-        const tally = mentions.get(s.id);
+        const tally = mentions?.get(s.id);
         const documentId = s.identifier ?? hit._id;
         const fragmentsOfHit = hit.highlight?.annotatedText ?? [];
         const translationSnippets = translated.get(hit._id);
@@ -166,8 +190,11 @@ export function registerSearchDocuments(server: McpServer) {
             : {}),
           snippets: fragmentsOfHit.map((f) => renderFragment(f, format)),
           ...(translationSnippets?.length ? { translation_snippets: translationSnippets } : {}),
-          ...(placesPer > 0 ? documentPlaces(docPlaces.get(s.id) ?? [], graph, searched, placesPer) : {}),
-          viewer_url: viewerUrlForDocument(documentId, viewerHighlight(fragmentsOfHit)),
+          ...(docPlaces && !isLarge(s) ? documentPlaces(docPlaces.get(s.id) ?? [], graph, searched, placesPer) : {}),
+          ...(isLarge(s) && (wantsMentions || placesPer > 0)
+            ? { not_counted: `A document of ${s.scanCount} scans: its mentions and places are not counted in a list of results (that takes too long). count_mentions with inventory and year filters counts its mentions; get_document lists what its text is linked to.` }
+            : {}),
+          viewer_url: viewerUrlForDocument(documentId, viewerHighlight(fragmentsOfHit, viewerQuery)),
           uri: uriFor('document', s.identifier ?? hit._id),
         };
       });
@@ -185,6 +212,7 @@ export function registerSearchDocuments(server: McpServer) {
         ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         ...(countMentions ? { mentions_on_this_page: [...mentions.values()].reduce((s, t) => s + t.total, 0) } : {}),
+        ...(leftOut.length ? { left_out: leftOut.map((what) => `Could not be added to this answer: ${what}.`) } : {}),
         ...(built.searchesTranslation
           ? {
               translation_note:
@@ -194,7 +222,7 @@ export function registerSearchDocuments(server: McpServer) {
         results,
         ...(typeLabels.size ? { document_type_records: Object.fromEntries([...typeLabels].map(([id, label]) => [label, recordPage('thesaurus', id)])) } : {}),
         ...(args.geojson && graph ? { geojson: pageGeojson(results, graph) } : {}),
-        ...(placesPer > 0
+        ...(docPlaces
           ? {
               places_note:
                 'places = places linked to mentions anywhere in the document (automatic linking; wrong and missing links occur), most mentioned first; searched = asked for by a place id, within: or region of this search. Places without lat/lon have no coordinates. label = the preferred label of the place record (often a modern name, e.g. Jakarta for Batavia); spellings show what was actually linked: an implausible spelling (e.g. "Jndien" linked to Londen) is a wrong link.',
@@ -225,14 +253,18 @@ interface TranslationSnippet {
  * record of a document has the translation of each page, and a snippet is on the page whose
  * translation has its text. Without the record the snippets are given without a scan.
  */
-async function translationSnippets(hits: Array<{ _id: string; _source: DocSource; highlight?: Record<string, string[]> }>): Promise<Map<string, TranslationSnippet[]>> {
+async function translationSnippets(hits: Array<{ _id: string; _source: DocSource; highlight?: Record<string, string[]> }>, leftOut: string[]): Promise<Map<string, TranslationSnippet[]>> {
   const out = new Map<string, TranslationSnippet[]>();
   await Promise.all(
     hits.map(async (hit) => {
       const marked = hit.highlight?.[TRANSLATION_FIELD] ?? [];
       if (!marked.length) return;
       const plain = marked.map((fragment) => fragment.replace(/[«»]/g, ''));
-      const pages = await documentTranslations(hit._source.identifier ?? hit._id).catch(() => []);
+      const name = hit._source.identifier ?? hit._id;
+      const pages = await documentTranslations(name).catch((error: unknown) => {
+        leftOut.push(`the scans of the translation snippets of ${name}: its record could not be read, so scan_id and viewer_url are null (${error instanceof Error ? error.message : String(error)})`);
+        return [];
+      });
       const located = locateTranslationSnippets(plain, pages);
       out.set(
         hit._id,
@@ -245,10 +277,13 @@ async function translationSnippets(hits: Array<{ _id: string; _source: DocSource
 
 const collapse = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-/** Highlight for the viewer link: all matched words, and the first snippet that has a match. */
-function viewerHighlight(fragments: string[]) {
-  const q = viewerHitQuery(fragments);
+/**
+ * Highlight for the viewer link: the search to run on the document (without one, the words that
+ * were marked here), and the first snippet that has a match.
+ */
+function viewerHighlight(fragments: string[], query: string | null) {
   const snippet = fragments.map(viewerSnippet).find(Boolean);
+  const q = snippet ? query || viewerHitQuery(fragments) : '';
   return q && snippet ? { q, snippet } : null;
 }
 

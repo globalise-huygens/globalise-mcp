@@ -29,7 +29,7 @@ import { fetchJson } from '../util/http.ts';
 import { BETWEEN_WORDS, linkOf, parseWords } from './annotatedText.ts';
 import { anyToken, tokenTerm } from './compile.ts';
 import { countParts, linkToken, settlementPlace } from './documentFields.ts';
-import { esSearch, esSearchIndices, splitTitles } from './es.ts';
+import { esSearch, esSearchIndices, splitTitles, type EsOptions } from './es.ts';
 import { localId, parseId, uriFor, wayLeaves } from './ids.ts';
 
 export interface GeoPoint {
@@ -572,7 +572,7 @@ export function placesInFragments(fragments: string[]): DocumentPlace[] {
  * Every linked place in each document (by persistent URI), in one request: the annotated
  * highlighter returns just the words with a place: token, each carrying the id of its place.
  */
-export async function placesInDocuments(uris: string[]): Promise<Map<string, DocumentPlace[]>> {
+export async function placesInDocuments(uris: string[], options?: EsOptions): Promise<Map<string, DocumentPlace[]>> {
   const out = new Map<string, DocumentPlace[]>();
   if (!uris.length) return out;
   const data = await esSearch<{ id: string }>('documents', {
@@ -584,7 +584,7 @@ export async function placesInDocuments(uris: string[]): Promise<Map<string, Doc
         annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: { prefix: { annotatedText: 'place:' } } },
       },
     },
-  });
+  }, options);
   for (const hit of data.hits.hits) out.set(hit._source.id, placesInFragments(hit.highlight?.annotatedText ?? []));
   return out;
 }

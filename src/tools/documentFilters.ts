@@ -108,6 +108,8 @@ export interface BuiltDocumentQuery {
   referenceData: Record<string, unknown> | null;
   /** The same search on globalise.nl/search, for the user to open and check. */
   portal: PortalSearch;
+  /** Whether the search has a region, which the portal can't search: its link is the search without it. */
+  hasRegion: boolean;
 }
 
 /** As many records and concepts of a search as are described for context. */
@@ -290,5 +292,5 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   const placeExplanation = await explainPlaces({ criteria, region: args.region, scope: args.region_applies_to, regionSettlements, withNames: matching === 'links_and_names' });
   // The portal adds the variants itself: the link holds the words as they were written.
   const portal = portalSearch({ tree: chosen, notInLink, withVariants: variants.size > 0 });
-  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal };
+  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal, hasRegion: region };
 }

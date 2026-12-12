@@ -16,7 +16,7 @@
 
 import { BETWEEN_WORDS, parseWords } from './annotatedText.ts';
 import { DATE_BEGIN } from './documentFields.ts';
-import { esSearch, type EsQuery } from './es.ts';
+import { esSearch, type EsOptions, type EsQuery } from './es.ts';
 
 /** Highlight settings that return the passages around the hits of a query, and nothing else. */
 export function mentionHighlight(query: EsQuery) {
@@ -85,7 +85,7 @@ export const topEntries = (map: Map<string, number>, n: number) =>
   [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([key, count]) => ({ key, count }));
 
 /** Mention tallies for specific documents (by persistent URI) under a query. */
-export async function mentionsForDocuments(query: EsQuery, uris: string[]): Promise<Map<string, MentionTally>> {
+export async function mentionsForDocuments(query: EsQuery, uris: string[], options?: EsOptions): Promise<Map<string, MentionTally>> {
   const out = new Map<string, MentionTally>();
   if (!uris.length) return out;
   const data = await esSearch<{ id: string }>('documents', {
@@ -93,7 +93,7 @@ export async function mentionsForDocuments(query: EsQuery, uris: string[]): Prom
     _source: ['id'],
     query: { bool: { must: [query], filter: [{ terms: { id: uris } }] } },
     highlight: mentionHighlight(query),
-  });
+  }, options);
   for (const hit of data.hits.hits) out.set(hit._source.id, tallyFragments(hit.highlight?.annotatedText ?? []));
   return out;
 }
