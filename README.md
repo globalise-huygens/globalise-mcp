@@ -45,10 +45,15 @@ reads the portal's parser, compiler and `MANUAL.md` from its git repository at a
 temporary folder; nothing is changed there) and checks that:
 
 1. the example queries of the manual find the numbers of documents that the manual gives;
-2. every query (those of the manual and some eighty more) compiles to the same Elasticsearch query
-   as the portal compiles its search link to, and the link reads there as the portal writes it;
+2. every query (those of the manual and some eighty more, the parameters of a search, a record
+   with its names) compiles to the same Elasticsearch query as the portal compiles its search
+   link to, and the link reads there as the portal writes it;
 3. what the portal refuses ("Mistakes in a query"), this server refuses;
 4. 5,000 random queries are refused with a sentence or compile to what their link compiles to.
+
+It does not compare: the lookups themselves (which concepts a label gives: both compilers get
+the lookups of this server; the counts of the manual's examples go through them), the links to
+the tabs with records (`search_reference_data`, `analyze_persons`), and the notices of the portal.
 
 For a next index: `GLOBALISE_DOCUMENTS_INDEX=<index> pnpm parity`, once the portal has counted its
 manual on it. `GLOBALISE_PORTAL_REPO` and `GLOBALISE_PORTAL_REF` say where the portal is (default:
@@ -226,7 +231,7 @@ dependencies must be at least a week old (`minimumReleaseAge` in `pnpm-workspace
 pnpm install
 pnpm test            # unit tests: every field and parameter as a compiled query, the parser, the limits
 pnpm typecheck
-pnpm smoke           # 82 calls of every tool against the live services, each with a check; one record,
+pnpm smoke           # 89 calls of every tool against the live services, each with a check; one record,
                      # one number; one link of every kind opened; the size of the answers
 pnpm parity          # the search against the portal's own parser, compiler and manual (see above)
 pnpm inspect         # MCP Inspector UI
