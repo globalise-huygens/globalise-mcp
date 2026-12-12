@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
 import { parseAnnotated, plainText, renderSegments, summariseEntities, type Counted, type TextFormat } from '../globalise/annotatedText.ts';
-import { DATE_BEGIN, DATE_END, languageName, settlementParts } from '../globalise/documentFields.ts';
+import { dateOf, languageName, settlementParts } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentScanIds, localId, parseId, recordPage, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
 import { placeGraph } from '../globalise/places.ts';
@@ -85,7 +85,7 @@ export function registerGetDocument(server: McpServer) {
         document_id: parsed.id,
         uri: parsed.uri,
         title: s.title,
-        date: { start: s[DATE_BEGIN], end: s[DATE_END] },
+        date: dateOf(s),
         settlement: settlementParts(s.settlement).join(', ') || null,
         ...(typeIds.length ? { document_types: typeIds.map((id: string) => ({ id, label: conceptNames.get(id) ?? id, object_card_url: recordPage('thesaurus', id) })) } : {}),
         ...(languages.length ? { languages: languages.map((code: string) => ({ code, name: languageName(code) })) } : {}),

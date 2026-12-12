@@ -559,8 +559,8 @@ The user must be able to see how far to trust each part of your answer. Always:
    "this is my reading of an unclear passage").
  - Say what you could not establish, what is ambiguous (a name that may be several people, a place
    name with several candidates, an unclear word or number in the transcription, a date that is only
-   a year), and what the tools reported as unresolved, approximate or capped (totals of "10000+",
-   samples, truncated lists, a concept or place that was resolved by guess: check resolved /
+   a year), and what the tools reported as unresolved, approximate or capped (matching_documents
+   of "10000+", samples, lists that are cut, a concept or place that was resolved by guess: check
    query_interpretation).
  - Report contradictions and weak evidence instead of smoothing them over; few hits are weak
    evidence either way, and a missing hit does not mean that something did not happen.

@@ -166,7 +166,7 @@ export function registerAnalyzePersons(server: McpServer) {
         persons_not_in_listed_groups: total - inAny,
         persons_without_any_value: total - withValue,
         ...(cross ? { cross_groups_from: cross.description } : {}),
-        ...(resolutions.length ? { resolved: resolutions } : {}),
+        ...(resolutions.length ? { query_interpretation: resolutions } : {}),
         search_on_globalise_nl: await portalSearch({
           pills: groups.under
             ? [...pills, [{ field: groups.kind === 'place' ? 'place' : groupBy === 'occupation' ? 'profession' : groupBy, id: `${groups.kind === 'place' ? 'place' : 'thesaurus'}:${groups.under.id}`, label: groups.under.label }]]

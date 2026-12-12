@@ -250,7 +250,7 @@ export function registerSearchReferenceData(server: McpServer) {
 
       return json({
         ...(text ? { query: text } : {}),
-        ...(resolved.length ? { resolved } : {}),
+        ...(resolved.length ? { query_interpretation: resolved } : {}),
         ...(Object.keys(portal).length
           ? {
               search_on_globalise_nl: portal,

@@ -131,7 +131,7 @@ async function politiesNamed(text: string, isPattern: boolean): Promise<Array<{ 
 export interface Resolution {
   field: string;
   input: string;
-  resolvedTo?: string;
+  resolved_to?: string;
   method: string;
   /** For regions: which places were used, and how. */
   region?: RegionSummary;
@@ -169,7 +169,7 @@ export async function regionIds(spec: RegionSpec, field = 'region'): Promise<{ i
     resolution: {
       field,
       input: JSON.stringify(spec),
-      resolvedTo: `${ids.length} place ids`,
+      resolved_to: `${ids.length} place ids`,
       method: 'region → every place record inside it (part-of hierarchy and/or coordinates) → mentions linked to any of those ids in the text',
       region: summary,
     },
@@ -260,7 +260,7 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           if (node.type === 'entity') {
             const withoutRecord = linkedToUnknown.get(node.id);
             note({
-              resolvedTo: withoutRecord ? `${localId(node.id)}: the reference data has no record with this id, but ${withoutRecord} documents are linked to it` : `${node.label} (${localId(node.id)})`,
+              resolved_to: withoutRecord ? `${localId(node.id)}: the reference data has no record with this id, but ${withoutRecord} documents are linked to it` : `${node.label} (${localId(node.id)})`,
               method: `by identity: the words that the text links to this record, in any spelling${search.linkedInClasses ? `, where they are tagged as ${classes(search)}` : ''}; mentions that were not linked to it are missed`,
             });
           } else {
@@ -268,10 +268,10 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           }
           return;
         case 'link': {
-          if (node.type === 'entity') return void note({ resolvedTo: `${node.label} (${localId(node.id)})`, method: 'the words that the text links to this record; few mentions are linked to a polity' });
+          if (node.type === 'entity') return void note({ resolved_to: `${node.label} (${localId(node.id)})`, method: 'the words that the text links to this record; few mentions are linked to a polity' });
           const records = await politiesNamed(text, isPattern);
           resolved.records.set(key, records.map((record) => record.id));
-          return void note({ resolvedTo: records.length ? listed(records) : 'no polity with this name', method: 'every polity with this name, or with a ruler of this name, each where a word of the text is linked to it (few are); for the name as words use organisation: or place:' });
+          return void note({ resolved_to: records.length ? listed(records) : 'no polity with this name', method: 'every polity with this name, or with a ruler of this name, each where a word of the text is linked to it (few are); for the name as words use organisation: or place:' });
         }
         case 'concept': {
           // A wildcard in a field with classes is about the words of its mentions, not about labels.
@@ -283,7 +283,7 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           const which = node.type === 'entity' ? 'this concept' : `every concept with this label${search.roots ? ` among the concepts of ${name}:` : ''}`;
           const asWords = node.type !== 'entity' && search.classes ? `; also the word itself inside a mention tagged as ${classes(search)}` : '';
           return void note({
-            resolvedTo: concepts.length ? listed(concepts) : 'no concept with this label',
+            resolved_to: concepts.length ? listed(concepts) : 'no concept with this label',
             method: search.inText
               ? `${which}, with the ${withNarrower.length - ids.length || 'no'} concept(s) below ${ids.length === 1 ? 'it' : 'them'} (browse_concepts lists them), where a word of the text is linked to one of them${asWords}`
               // The document has the way to its type, so a type is found with every type below it.
@@ -296,13 +296,13 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           return void resolutions.push({ ...resolution, input: text });
         }
         case 'event':
-          return void note({ resolvedTo: findEventToken(text)?.label, method: 'words tagged as an event of this class or category of the event ontology' });
+          return void note({ resolved_to: findEventToken(text)?.label, method: 'words tagged as an event of this class or category of the event ontology' });
         case 'keyword':
           if (search.language && !isPattern) {
             const code = languageCode(text);
-            return void note({ resolvedTo: `${code} (${languageName(code)})`, method: 'language of the document (ISO 639-3 code in the index); a document can have several' });
+            return void note({ resolved_to: `${code} (${languageName(code)})`, method: 'language of the document (ISO 639-3 code in the index); a document can have several' });
           }
-          if (search.separator) return void note({ resolvedTo: settlementParts(text).join(' | '), method: 'place of writing by name (any case); a document sent from more than one settlement ("Batavia,Surat") is found by each of them' });
+          if (search.separator) return void note({ resolved_to: settlementParts(text).join(' | '), method: 'place of writing by name (any case); a document sent from more than one settlement ("Batavia,Surat") is found by each of them' });
           return;
         default:
       }

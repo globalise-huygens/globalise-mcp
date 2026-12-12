@@ -25,6 +25,10 @@ export const TRANSLATION_FIELD = 'translation';
 export const DATE_BEGIN = 'dateBegin';
 export const DATE_END = 'dateEnd';
 
+/** The date of a document as every answer gives it: a day, or the first and last day of its dates. */
+export const dateOf = (source: { dateBegin?: string; dateEnd?: string }): string | null =>
+  !source.dateBegin && !source.dateEnd ? null : source.dateBegin === source.dateEnd ? source.dateBegin! : `${source.dateBegin ?? '?'} / ${source.dateEnd ?? '?'}`;
+
 /** The fields of a document that the tools show. */
 export const DOCUMENT_SOURCE = ['id', 'identifier', 'title', 'settlement', 'language', 'type', 'inventoryNumber', 'scanCount', DATE_BEGIN, DATE_END, 'archiveDescription'];
 

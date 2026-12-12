@@ -475,7 +475,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
       const docs = JSON.parse(text.text);
       list.textContent = '';
       list.className = '';
-      list.append(el('div', docs.total + ' documents; first ' + docs.results.length + ' by relevance:', 'note'));
+      list.append(el('div', docs.matching_documents + ' documents; first ' + docs.results.length + ' by relevance:', 'note'));
       for (const d of docs.results) {
         const item = el('div', undefined, 'doc');
         item.append(el('div', d.title || d.document_id, 't'), el('div', [d.date, d.settlement, d.document_id].filter(Boolean).join(' · '), 'note'));

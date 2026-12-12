@@ -201,7 +201,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
       resolutions.push({
         field: 'region (place of writing)',
         input: JSON.stringify(args.region),
-        resolvedTo: settlements.length ? settlements.join(' | ') : 'no place of writing matches',
+        resolved_to: settlements.length ? settlements.join(' | ') : 'no place of writing matches',
         method: 'the settlements (places of writing) whose place record is in the region, or overlaps a place in it; a document that was sent from several settlements is found by each',
       });
       if (scope === 'place_of_writing' && settlements.length) linkedRegion = { type: 'field', field: 'settlement', clause: settlements.length > 1 ? { type: 'or', clauses: settlements.map(valueOf) } : valueOf(settlements[0]) };

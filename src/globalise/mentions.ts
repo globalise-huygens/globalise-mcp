@@ -14,7 +14,7 @@
 // words of a name come in one fragment; a name that a fragment boundary cuts is joined again when
 // one fragment ends with a hit and the next starts with a hit of the same token.
 
-import { BETWEEN_WORDS, parseWords } from './annotatedText.ts';
+import { BETWEEN_WORDS, parseWords, type Span } from './annotatedText.ts';
 import { DATE_BEGIN } from './documentFields.ts';
 import { esSearch, type EsOptions, type EsQuery } from './es.ts';
 
@@ -40,6 +40,20 @@ const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface
 const LINK_TOKEN = /^(?:place|person|ship|group|polity|thesaurus):/;
 const CLASS_TOKEN = /^(?:nerClass|ner|events|eventClass):/;
 const ON_ONE_LINE = /^[ \t]*$/;
+
+/**
+ * What a marked word matched. For a search for any of a group (the concepts below a concept, the
+ * polities with a name, the places of a region) the index gives the whole group as the term that
+ * matched: then it is the token of the group that the word itself has, so that a mention is
+ * counted under the concept or record that it is linked to.
+ */
+function termOf(span: Span): string {
+  const term = span.hitTerm ?? '';
+  const group = term.replace(/^\(|\)$/g, '').split(' ');
+  if (group.length < 2 || !group.every((token) => LINK_TOKEN.test(token) || CLASS_TOKEN.test(token))) return term;
+  const own = new Set(Object.entries(span.tokens).flatMap(([key, values]) => values.map((value) => `${key}:${value}`)));
+  return group.find((token) => own.has(token)) ?? `one of ${group.length} (${group.slice(0, 2).join(', ')}, …)`;
+}
 
 /**
  * Whether a marked word goes on the mention before it, given what stands between them.
@@ -77,7 +91,7 @@ export function tallyFragments(fragments: string[], into: MentionTally = emptyTa
         between += typeof segment === 'string' ? segment : segment.surface;
         continue;
       }
-      const term = segment.hitTerm ?? '';
+      const term = termOf(segment);
       const run = open as { terms: string[]; surface: string } | null;
       // Over the boundary of two passages only the same token: a name that the boundary cut.
       const last = run?.terms.at(-1) ?? '';

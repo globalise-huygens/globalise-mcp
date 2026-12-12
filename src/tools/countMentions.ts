@@ -23,7 +23,7 @@ export function registerCountMentions(server: McpServer) {
     {
       title: 'Count mentions (not documents)',
       description:
-        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, names, ids of records or concepts, events). Returns the total, the spellings actually matched (useful with wildcards, and with ids: every spelling linked to a person, place or concept), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval. Every word of a name is marked; a run of such words counts as one mention. Words in the English translation (translation:( … )) narrow the documents but are not counted.',
+        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, names, ids of records or concepts, events). Returns the total, the terms that matched (for a concept with the concepts below it: the mentions per concept), the spellings actually matched (useful with wildcards, and with ids: every spelling linked to a person, place or concept), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval. Every word of a name is marked; a run of such words counts as one mention. Words in the English translation (translation:( … )) narrow the documents but are not counted.',
       inputSchema: {
         ...documentFilterShape,
         max_exact_documents: z.number().int().min(10).max(2000).default(500).describe('Count every document when the search matches at most this many; otherwise estimate from a sample.'),
@@ -55,7 +55,7 @@ export function registerCountMentions(server: McpServer) {
       const exact = result.mode === 'exact';
 
       return json({
-        documents_matching: documents,
+        matching_documents: documents,
         mentions: exact
           ? { mode: 'exact', total: result.mentions }
           : {
@@ -73,13 +73,18 @@ export function registerCountMentions(server: McpServer) {
         by_query_term: await labelled(topEntries(result.tally.byTerm, TERMS_LISTED)),
         spellings_found: topEntries(result.tally.bySurface, SPELLINGS_LISTED).map((e) => ({ spelling: e.key, mentions: e.count })),
         ...(result.tally.byTerm.size > TERMS_LISTED || result.tally.bySurface.size > SPELLINGS_LISTED
-          ? { lists_cut: `by_query_term has the ${TERMS_LISTED} most frequent of ${result.tally.byTerm.size} terms, spellings_found the ${SPELLINGS_LISTED} most frequent of ${result.tally.bySurface.size} spellings.` }
+          ? {
+              lists_cut: [
+                ...(result.tally.byTerm.size > TERMS_LISTED ? [`by_query_term has the ${TERMS_LISTED} most frequent of ${result.tally.byTerm.size} terms`] : []),
+                ...(result.tally.bySurface.size > SPELLINGS_LISTED ? [`spellings_found has the ${SPELLINGS_LISTED} most frequent of ${result.tally.bySurface.size} spellings`] : []),
+              ].join('; '),
+            }
           : {}),
         ...(exact && documents ? { by_decade: await byDecade(result) } : {}),
         top_documents: [...result.perDocument]
           .sort((a, b) => b.mentions - a.mentions)
           .slice(0, args.top_documents ?? 10)
-          .map((d) => ({ document_id: d.identifier, title: d.title, date: d.dateBegin, settlement: d.settlement ?? null, mentions: d.mentions, viewer_url: viewerUrlForDocument(d.identifier) })),
+          .map((d) => ({ document_id: d.identifier, title: d.title, date_start: d.dateBegin, settlement: d.settlement ?? null, mentions: d.mentions, viewer_url: viewerUrlForDocument(d.identifier) })),
         ...(exact ? {} : { breakdowns_note: 'by_query_term, spellings_found and top_documents are based on the sample.' }),
         what_counts: WHAT_COUNTS,
         search_on_globalise_nl: built.portal,

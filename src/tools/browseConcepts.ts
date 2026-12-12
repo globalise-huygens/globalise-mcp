@@ -77,7 +77,7 @@ export function registerBrowseConcepts(server: McpServer) {
           object_card_url: recordPage('thesaurus', record.id),
           usage: usage.get(record.id),
         },
-        ...(resolved.method !== 'concept id' ? { resolved: { input: args.concept, to: `${resolved.label} (${resolved.id})`, method: resolved.method, ...(resolved.alternatives?.length ? { alternatives: resolved.alternatives } : {}) } } : {}),
+        ...(resolved.method !== 'concept id' ? { query_interpretation: [{ field: 'concept', input: args.concept, resolved_to: `${resolved.label} (${resolved.id})`, method: resolved.method, ...(resolved.alternatives?.length ? { alternatives: resolved.alternatives } : {}) }] } : {}),
         [record.type === 'ConceptScheme' ? 'top_concepts' : 'narrower']: page,
         narrower_total: record.narrower.length,
         offset,

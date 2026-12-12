@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
+import { dateOf } from '../globalise/documentFields.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
 import { hasRecordPage, manifestUri, parseId, recordPage, uriFor, viewerUrlForDocument, viewerUrlForInventory, type EntityKind } from '../globalise/ids.ts';
 import { recordProperty, summariseRecord } from '../globalise/linkedart.ts';
@@ -180,7 +181,7 @@ async function inventorySummary(inventory: string) {
     documents: docs.hits.hits.map((h) => ({
       document_id: h._source.identifier,
       title: h._source.title,
-      date: h._source.dateBegin === h._source.dateEnd ? h._source.dateBegin : `${h._source.dateBegin} / ${h._source.dateEnd}`,
+      date: dateOf(h._source),
       scans: h._source.scanCount,
       settlement: h._source.settlement || null,
     })),

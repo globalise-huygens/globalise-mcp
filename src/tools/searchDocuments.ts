@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../config.ts';
 import { renderFragment, viewerHitQuery, viewerSnippet, type TextFormat } from '../globalise/annotatedText.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
-import { DATE_BEGIN, DATE_END, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
+import { DATE_BEGIN, DATE_END, dateOf, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { localId, parseId, recordPage, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
 import { documentTranslations, locateTranslationSnippets } from '../globalise/translations.ts';
@@ -79,7 +79,7 @@ export function registerSearchDocuments(server: McpServer) {
         page_size: z.number().int().min(1).max(25).default(10),
         snippets_per_document: z.number().int().min(0).max(5).default(3),
         snippet_format: z.enum(['plain', 'inline']).default('inline').describe('inline keeps the tags as [text]{class links}, e.g. [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>}, [gearriveert]{Arriving}; plain is just the text.'),
-        exact_total: z.boolean().default(false).describe('Count all hits exactly (slower for broad queries); otherwise totals above 10,000 are reported as "10000+".'),
+        exact_total: z.boolean().default(false).describe('Count all hits exactly (slower for broad queries); otherwise matching_documents above 10,000 is given as "10000+".'),
         count_mentions: z.boolean().default(true).describe('Count the occurrences of the search terms in each returned document (and the spellings matched).'),
         show_es_query: z.boolean().default(false).describe('Include the Elasticsearch query for reproducibility.'),
         places_per_document: z.number().int().min(0).max(50).default(10).describe('List this many linked places per document (most mentioned first), with coordinates and mention counts; 0 = none.'),
@@ -179,7 +179,7 @@ export function registerSearchDocuments(server: McpServer) {
         return {
           document_id: s.identifier ?? hit._id,
           title: s.title,
-          date: s.dateBegin === s.dateEnd ? s.dateBegin : `${s.dateBegin ?? '?'} / ${s.dateEnd ?? '?'}`,
+          date: dateOf(s),
           settlement: settlementParts(s.settlement).join(', ') || null,
           ...(asList(s.language).length ? { languages: asList(s.language).map(languageName) } : {}),
           ...(asList(s.type).length ? { document_types: asList(s.type).map((uri) => typeLabels.get(conceptIdOf(uri)) ?? conceptIdOf(uri)) } : {}),
@@ -203,8 +203,9 @@ export function registerSearchDocuments(server: McpServer) {
       });
 
       return json({
-        total: total.relation === 'gte' ? `${total.value}+` : total.value,
-        total_counts: 'documents (use count_mentions for the number of occurrences)',
+        matching_documents: total.relation === 'gte' ? `${total.value}+` : total.value,
+        ...(total.relation === 'gte' ? { matching_documents_note: 'At least this many documents: ask with exact_total=true for the number.' } : {}),
+        counts: 'documents (count_mentions counts occurrences)',
         page,
         page_size: pageSize,
         has_more: from + results.length < Math.min(total.value, 10_000),

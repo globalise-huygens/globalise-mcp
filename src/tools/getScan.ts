@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { scanViewerToolMeta } from '../apps/scanViewer.ts';
 import { pageTranslation, TRANSLATION_NOTE } from '../globalise/translations.ts';
 import { config } from '../config.ts';
+import { dateOf } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentContainsScan, documentScanIds, iiifImageUrl, parseId, scanRef, uriFor, viewerUrlForScan } from '../globalise/ids.ts';
 import { fetchImageBase64, locateQuote, scanAnnotations, scanImage, scanTranscription } from '../globalise/scan.ts';
@@ -152,15 +153,21 @@ export function registerGetScan(server: McpServer) {
   );
 }
 
+// The inventory with most documents has some 700.
+const MAX_DOCUMENTS_OF_INVENTORY = 5000;
+
 /** The document that contains a scan: documents are scan ranges within an inventory. */
 async function containingDocument(scanId: string, inventory: string) {
   const data = await esSearch<Record<string, any>>('documents', {
-    size: 1000,
+    size: MAX_DOCUMENTS_OF_INVENTORY,
+    track_total_hits: true,
     _source: ['identifier', 'title', 'dateBegin', 'dateEnd'],
     query: { term: { inventoryNumber: inventory } },
   });
   const hit = data.hits.hits.find((h) => documentContainsScan(String(h._source.identifier), scanId));
+  // Not found among a part of the documents is not "in no document".
+  if (!hit && data.hits.total.value > data.hits.hits.length) throw new Error(`inventory ${inventory} has ${data.hits.total.value} documents, more than are read to find the one of a scan (${MAX_DOCUMENTS_OF_INVENTORY})`);
   if (!hit) return null;
   const s = hit._source;
-  return { document_id: s.identifier, title: s.title, date: s.dateBegin === s.dateEnd ? s.dateBegin : `${s.dateBegin} / ${s.dateEnd}`, uri: uriFor('document', s.identifier) };
+  return { document_id: s.identifier, title: s.title, date: dateOf(s), uri: uriFor('document', s.identifier) };
 }

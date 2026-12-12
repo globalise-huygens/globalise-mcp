@@ -148,6 +148,17 @@ describe('annotated text: a token per word', () => {
     expect(summariseEntities(parseAnnotated(`${unlinked('Jan')} ${unlinked('Pietersz')}\n${unlinked('Claes')} ${unlinked('Jansz')}`)).unlinkedPersonNames.map((n) => n.surface)).toEqual(['Jan Pietersz', 'Claes Jansz']);
   });
 
+  it('counts a mention of a group under the concept or record that the word is linked to', () => {
+    const group = '%28thesaurus%3AA+thesaurus%3AB+thesaurus%3AC%29';
+    const hit = (word: string, concept: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aprf&thesaurus%3A${concept})`;
+    const tally = tallyFragments([`de ${hit('opper', 'B')} ${hit('coopman', 'B')} en de ${hit('coopman', 'A')}, ${hit('coopman', 'A')}`]);
+    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'thesaurus:B': 1, 'thesaurus:A': 2 });
+    expect(tally.bySurface.get('opper coopman')).toBe(1);
+    // The polities with a name: each by its own record.
+    const polity = (word: string, id: string) => `[${word}](_hit_term=polity%3APolity_6+polity%3APolity_104&ner%3AGroup&polity%3A${id})`;
+    expect(Object.fromEntries(tallyFragments([`${polity('Mataram', 'Polity_6')} ${polity('Mataram', 'Polity_104')}`]).byTerm)).toEqual({ 'polity:Polity_6': 1, 'polity:Polity_104': 1 });
+  });
+
   it('gives a viewer query with the whole name, not its single words', () => {
     const fragment = `van [Cabo](_hit_term=place%3AGLOB_479&${place}) [de](_hit_term=place%3AGLOB_479&${place}) [Hoop](_hit_term=place%3AGLOB_479&${place}) gesonden`;
     expect(viewerHitQuery([fragment])).toBe('"Cabo de Hoop"');

@@ -125,7 +125,7 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     documentsLink({ pills: ['@{person|person%3APerson_26454|Hendrick%20Swaardecroon}'] })(r) ??
     (r.results?.some((d: any) => d.snippets?.some((t: string) => /«\[[^\]]+\]\{per_name person:Person_26454\}»/.test(t))) ? null : `no marked mention of the person: ${JSON.stringify(r.results?.[0]?.snippets)}`)],
   ['search_documents', { query: '(person:Person_26454 event:Arriving)~10 commodity:nagelen', page_size: 1 }, documentsLink({ text: 'event:Arriving)~10 commodity:nagelen' })],
-  ['search_documents', { query: 'batavia NOT IN place origin:javaan', page_size: 1, snippets_per_document: 1 }, (r) => (r.total === 0 ? 'nothing found' : documentsLink({ text: 'batavia NOT IN place:* origin:javaan' })(r))],
+  ['search_documents', { query: 'batavia NOT IN place origin:javaan', page_size: 1, snippets_per_document: 1 }, (r) => (r.matching_documents === 0 ? 'nothing found' : documentsLink({ text: 'batavia NOT IN place:* origin:javaan' })(r))],
   ['count_mentions', { query: 'person:"Hendrick Swaardecroon"', year_from: 1700, year_to: 1702 }, (r) =>
     (r.spellings_found?.some((s: any) => /hendri[c]?k swaardecroon/.test(s.spelling)) ? null : `a name of two words is not one mention: ${JSON.stringify(r.spellings_found?.slice(0, 3))}`)],
   // A record by the links of Globalise, or by its names as well: both are reported, the user chooses.
@@ -134,9 +134,9 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
       ? documentsLink({ pills: ['@{organisation|group%3AORG_1|'] })(r)
       : `no choice between links and names: ${JSON.stringify(r.record_matching)?.slice(0, 300)}`)],
   ['count_mentions', { entities: ['ORG_1'], match_records: 'links_and_names', year_from: 1700, year_to: 1700, max_exact_documents: 50, sample_size: 50 }, (r) =>
-    (r.record_matching?.used === 'links_and_names' && r.documents_matching === r.record_matching.documents_found.links_and_names
+    (r.record_matching?.used === 'links_and_names' && r.matching_documents === r.record_matching.documents_found.links_and_names
       ? documentsLink({ text: 'organisation:(@{organisation|group%3AORG_1|' })(r)
-      : `the search is not the one with names: ${r.documents_matching} ${JSON.stringify(r.record_matching?.documents_found)}`)],
+      : `the search is not the one with names: ${r.matching_documents} ${JSON.stringify(r.record_matching?.documents_found)}`)],
   // Plain words as written, or with their spelling variants as the portal searches them.
   ['search_documents', { query: '(paard zadel)~5', spelling_variants: true, page_size: 1, places_per_document: 0 }, (r) =>
     (r.spelling_variants?.used === true && r.spelling_variants.variants?.paard?.includes('paerd') && r.spelling_variants.documents_found.with_variants > r.spelling_variants.documents_found.as_written
@@ -159,7 +159,7 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     (!r.results?.some((d: any) => d.translation_snippets?.some((t: any) => /«/.test(t.text))) ? 'no marked translation snippet' : null) ??
     (!r.results?.some((d: any) => d.translation_snippets?.some((t: any) => String(t.viewer_url ?? '').endsWith('?view=translation'))) ? 'no translation snippet placed on its scan' : null)],
   ['search_documents', { query: 'doctype:letter settlement:Ternate slav*', page_size: 2 }, (r) =>
-    (typeof r.total === 'number' && r.total > 0) || String(r.total).endsWith('+') ? (r.results?.[0]?.document_types?.length ? null : 'no document_types') : `no letters from Ternate: ${r.total}`],
+    (typeof r.matching_documents === 'number' && r.matching_documents > 0) || String(r.matching_documents).endsWith('+') ? (r.results?.[0]?.document_types?.length ? null : 'no document_types') : `no letters from Ternate: ${r.matching_documents}`],
   ['search_documents', { query: 'compagnie', language: 'French', settlement: 'Jambi', page_size: 1, count_mentions: false }, documentsLink({ text: 'language:French' })],
   ['search_documents', { query: 'profession:"military occupations" batavia', page_size: 1, snippets_per_document: 1 }, (r) =>
     (r.query_interpretation ?? []).some((q: any) => /with the \d+ concept\(s\) below/.test(q.method ?? '')) ? null : 'profession not expanded to narrower concepts'],
@@ -215,11 +215,11 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['browse_concepts', { concept: 'commodities', offset: 2, limit: 3 }, (r) => (r.narrower?.length === 3 && r.offset === 2 && r.narrower_total > 3 ? null : `no page of narrower concepts: ${r.narrower?.length} of ${r.narrower_total}`)],
   ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }, (r) => portalLink(r.search_on_globalise_nl, { tab: 'persons', pills: ['@{profession|thesaurus%3A'] })],
   ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }, (r) => (r.persons_matching > 0 && r.groups?.length && r.sample_persons?.[0]?.object_card_url ? null : `no persons in Maluku: ${r.persons_matching}`)],
-  ['analyze_persons', { group_by: 'status', occupation: ['soldaat'], name: 'Jan*', cross_with: 'decade', cross_top: 2, sample: 1, top: 3 }, has('groups', 'resolved', 'search_on_globalise_nl.url', 'sample_persons')],
-  ['analyze_persons', { group_by: 'decade', place: ['GLOB2_894'], status: ['Contractant'], top: 3, sample: 0 }, (r) => (r.persons_matching >= 0 && r.resolved?.length === 2 ? null : 'no place or status resolved')],
+  ['analyze_persons', { group_by: 'status', occupation: ['soldaat'], name: 'Jan*', cross_with: 'decade', cross_top: 2, sample: 1, top: 3 }, has('groups', 'query_interpretation', 'search_on_globalise_nl.url', 'sample_persons')],
+  ['analyze_persons', { group_by: 'decade', place: ['GLOB2_894'], status: ['Contractant'], top: 3, sample: 0 }, (r) => (r.persons_matching >= 0 && r.query_interpretation?.length === 2 ? null : 'no place or status resolved')],
   ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }, has('results.places', 'place_data_explanation')],
   ['search_reference_data', { query: 'Mataram', kinds: ['polities', 'organisations', 'conversions'], limit: 2 }, has('results.polities')],
-  ['search_reference_data', { kinds: ['persons'], occupation: 'soldaat', status: 'Contractant', classification: 'soldaat', year_from: 1700, year_to: 1701, limit: 2, count_mentions: false }, has('results.persons', 'resolved')],
+  ['search_reference_data', { kinds: ['persons'], occupation: 'soldaat', status: 'Contractant', classification: 'soldaat', year_from: 1700, year_to: 1701, limit: 2, count_mentions: false }, has('results.persons', 'query_interpretation')],
   ['search_reference_data', { kinds: ['ships'], place: 'Batavia', year_from: 1700, year_to: 1710, limit: 3, count_mentions: false }, (r) =>
     portalLink(r.search_on_globalise_nl?.ships, { tab: 'ships', pills: ['@{place|place%3AGLOB2_894|'], text: 'year:1700-1710' })],
   ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }, (r) => portalLink(r.search_on_globalise_nl?.persons, { tab: 'persons', text: 'Pieter Both' })],
@@ -268,7 +268,7 @@ console.log('\n=== one record, one number');
 for (const [id, kind, name] of [['Person_26454', 'persons', 'Swaardecroon'], ['GLOB2_894', 'places', 'Batavia'], ['ORG_1', 'organisations', 'Compagnie'], ['45598da5-1a81-436e-939c-80f064ea0043', 'concepts', 'merchant']] as const) {
   try {
     const numbers: Record<string, unknown> = {
-      search_documents: (await answerOf('search_documents', { entities: [id], exact_total: true, page_size: 1, places_per_document: 0, snippets_per_document: 0, count_mentions: false })).total,
+      search_documents: (await answerOf('search_documents', { entities: [id], exact_total: true, page_size: 1, places_per_document: 0, snippets_per_document: 0, count_mentions: false })).matching_documents,
       get_record: (await answerOf('get_record', { id })).corpus_usage?.documents_with_a_linked_mention,
       search_reference_data: (await answerOf('search_reference_data', { query: name, kinds: [kind], limit: 25 })).results?.[kind]?.find((item: any) => item.id === id)?.documents_with_a_linked_mention,
       ...(kind === 'concepts' ? { browse_concepts: (await answerOf('browse_concepts', { concept: id, limit: 1 })).concept?.usage?.documents?.documents_with_a_linked_mention } : {}),
