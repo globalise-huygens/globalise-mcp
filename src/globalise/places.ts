@@ -503,16 +503,16 @@ export function settlementValues(): Promise<string[]> {
 }
 
 /**
- * Places of writing in the region: those whose place record (src/data/settlementPlaces.ts, read
- * from the records of their documents) is in the region, and those whose name is a spelling of a
- * place in it (e.g. "Cochin" → GLOB_299), where homonyms can match.
+ * Places of writing in the region: the settlements whose place record (src/data/settlementPlaces.ts,
+ * read from the records of their documents) is in the region, or overlaps a place in it: the
+ * record of a settlement is often the Company settlement (GLOB2_894_HUM_1), next to the city of
+ * that name, which has the coordinates.
  */
 export async function settlementsIn(places: PlaceNode[]): Promise<string[]> {
-  const ids = new Set(places.map((n) => n.id));
-  const names = new Set(places.flatMap((n) => n.names.map(normaliseName)).filter((n) => n.length > 2));
+  const ids = new Set(places.flatMap((n) => [n.id, ...n.overlaps]));
   return (await settlementValues()).filter((value) => {
     const place = settlementPlace(value);
-    return (place !== undefined && ids.has(place)) || names.has(normaliseName(value));
+    return place !== undefined && ids.has(place);
   });
 }
 

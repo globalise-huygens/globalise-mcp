@@ -16,7 +16,7 @@ export const PLACE_LIMITATIONS = {
   noCoordinates: 'Places without coordinates can never fall inside a box or radius.',
   hierarchy: '"Part of" relations are recorded for only some places and mix historical units (kingdoms, Company territories) with modern administrative regions; places not assigned to a region are missed by "within".',
   overlaps: 'Following overlapping records (city, kingdom and Company settlement of one name) can widen a region beyond what the name suggests.',
-  writing: 'The place of writing (settlement) is plain text, inferred for most documents and empty for many; it is not linked to place records, so it is matched by spelling.',
+  writing: 'The place of writing (settlement) is one of 35 names, inferred for most documents and empty for a third of them. The index has it by name only; which place record a settlement is comes from a table that was read from the records of its documents.',
 } as const;
 
 type Scope = 'mentions' | 'place_of_writing' | 'either';

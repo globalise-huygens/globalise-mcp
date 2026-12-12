@@ -72,7 +72,7 @@ export function registerSearchDocuments(server: McpServer) {
     {
       title: 'Search VOC documents',
       description:
-        'Search the Globalise corpus of machine-transcribed VOC documents (mostly 1605–1794), with the query language of globalise.nl/search: by text; by the persons, places, ships, organisations and polities that the text is linked to (by id) or names (by name); by occupations, statuses, commodities, ship types and other thesaurus concepts; by events of the event ontology; by date, place of writing, language, inventory and document type; and (with translation:( … )) by words in the English machine translation. Returns documents with highlighted snippets (matches in «»), snippets of the translation with the scan each is on, dates, document types, languages, ids and viewer links; when there are text matches, the viewer link opens the scan of the first snippet with the matched words highlighted. The text is early-modern Dutch: search with period spellings and variants. Results are documents, not individual mentions.',
+        'Search the Globalise corpus of machine-transcribed VOC documents (mostly 1605–1794), with the query language of globalise.nl/search: by text; by the persons, places, ships, organisations and polities that the text is linked to (by id) or names (by name); by occupations, statuses, commodities, ship types and other thesaurus concepts; by events of the event ontology; by date, place of writing, language, inventory and document type; and (with translation:( … )) by words in the English machine translation. Returns documents with highlighted snippets (matches in «»; a document that is found by its metadata or translation alone has document_start, its first words, in their place), snippets of the translation with the scan each is on, dates, document types, languages, ids and viewer links; when there are text matches, the viewer link opens the scan of the first snippet with the matched words highlighted. The text is early-modern Dutch: search with period spellings and variants. Results are documents, not individual mentions.',
       inputSchema: {
         ...documentFilterShape,
         sort: z.enum(['relevance', 'date_asc', 'date_desc']).default('relevance'),
@@ -172,7 +172,10 @@ export function registerSearchDocuments(server: McpServer) {
         const series = s.archiveDescription?.split(' • ');
         const tally = mentions?.get(s.id);
         const documentId = s.identifier ?? hit._id;
-        const fragmentsOfHit = hit.highlight?.annotatedText ?? [];
+        // Without a hit in the transcription the index gives the first words of the document: no snippet of a match.
+        const fragments = hit.highlight?.annotatedText ?? [];
+        const fragmentsOfHit = fragments.filter((fragment) => fragment.includes('_hit_term='));
+        const start = fragmentsOfHit.length ? undefined : fragments[0];
         const translationSnippets = translated.get(hit._id);
         return {
           document_id: s.identifier ?? hit._id,
@@ -189,6 +192,7 @@ export function registerSearchDocuments(server: McpServer) {
             ? { mentions: tally.total, spellings: topEntries(tally.bySurface, 5).map((e) => `${e.key} (${e.count})`) }
             : {}),
           snippets: fragmentsOfHit.map((f) => renderFragment(f, format)),
+          ...(start ? { document_start: renderFragment(start, format) } : {}),
           ...(translationSnippets?.length ? { translation_snippets: translationSnippets } : {}),
           ...(docPlaces && !isLarge(s) ? documentPlaces(docPlaces.get(s.id) ?? [], graph, searched, placesPer) : {}),
           ...(isLarge(s) && (wantsMentions || placesPer > 0)
@@ -227,6 +231,9 @@ export function registerSearchDocuments(server: McpServer) {
               places_note:
                 'places = places linked to mentions anywhere in the document (automatic linking; wrong and missing links occur), most mentioned first; searched = asked for by a place id, within: or region of this search. Places without lat/lon have no coordinates. label = the preferred label of the place record (often a modern name, e.g. Jakarta for Batavia); spellings show what was actually linked: an implausible spelling (e.g. "Jndien" linked to Londen) is a wrong link.',
             }
+          : {}),
+        ...(results.some((result) => 'document_start' in result)
+          ? { document_start_note: 'document_start is the first words of a document in which this search marks nothing in the transcription (it is found by its metadata or its translation): not a passage that matched.' }
           : {}),
         next_steps: results.length
           ? 'Give context from reference_data and link the records and concepts you name to their pages (object_card_url; document_type_records has the page of each document type, where its definition is). Use get_document for full text and tags, get_scan (with quote=…) to verify a passage on the scan, analyze_distribution to see how documents spread over time and places, count_mentions for total occurrences.'

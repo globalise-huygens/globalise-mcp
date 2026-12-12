@@ -7,20 +7,23 @@
 // just the passages around the matches.
 //
 // Every word of a name carries its tokens itself, and the words of a phrase are marked one by one,
-// so "Kaap de Goede Hoop" is four marks. A run of marked words with only white space between them
-// counts as one mention. The fragments are short passages around the hits (not single words), so
-// that the words of a name come in one fragment; a name that a fragment boundary cuts is joined
-// again when one fragment ends with a hit and the next starts with a hit of the same term. Two
-// different words that are searched and stand right next to each other (no comma between them)
-// count as one mention too; that is rare.
+// so "Kaap de Goede Hoop" is four marks. Marked words next to each other are one mention where
+// they are one thing (joinsRun): words linked to the same record or concept, words of the same
+// class on one line, and the different words of a phrase. The same plain word twice is two
+// mentions. The fragments are short passages around the hits (not single words), so that the
+// words of a name come in one fragment; a name that a fragment boundary cuts is joined again when
+// one fragment ends with a hit and the next starts with a hit of the same token.
 
 import { BETWEEN_WORDS, parseWords } from './annotatedText.ts';
 import { DATE_BEGIN } from './documentFields.ts';
 import { esSearch, type EsOptions, type EsQuery } from './es.ts';
 
+/** As many marked passages as are read of one document. */
+export const MAX_FRAGMENTS = 10_000;
+
 /** Highlight settings that return the passages around the hits of a query, and nothing else. */
 export function mentionHighlight(query: EsQuery) {
-  return { fields: { annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: query } } };
+  return { fields: { annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: MAX_FRAGMENTS, highlight_query: query } } };
 }
 
 export interface MentionTally {
@@ -32,6 +35,26 @@ export interface MentionTally {
 }
 
 export const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface: new Map() });
+
+// A hit term that is a token of the index: a link to a record or concept, or a class of what is tagged.
+const LINK_TOKEN = /^(?:place|person|ship|group|polity|thesaurus):/;
+const CLASS_TOKEN = /^(?:nerClass|ner|events|eventClass):/;
+const ON_ONE_LINE = /^[ \t]*$/;
+
+/**
+ * Whether a marked word goes on the mention before it, given what stands between them.
+ * - Linked to the same record or concept: one mention, also over one line break (a name of more words).
+ * - Tagged as the same class, without a link: one mention on one line. The index has no mark for
+ *   where a name ends, so two names right after each other are one; a list with a name per line is
+ *   a mention per line.
+ * - Different plain words: one mention (the words of a phrase).
+ * - The same plain word twice, or two different records: two mentions.
+ */
+function joinsRun(last: string, term: string, between: string): boolean {
+  if (last === term) return LINK_TOKEN.test(term) ? BETWEEN_WORDS.test(between) : CLASS_TOKEN.test(term) && ON_ONE_LINE.test(between);
+  const isToken = (value: string) => LINK_TOKEN.test(value) || CLASS_TOKEN.test(value);
+  return !isToken(last) && !isToken(term) && BETWEEN_WORDS.test(between);
+}
 
 /** Counts the mentions in highlight fragments (in the order of the text): a run of marked words is one. */
 export function tallyFragments(fragments: string[], into: MentionTally = emptyTally()): MentionTally {
@@ -56,8 +79,9 @@ export function tallyFragments(fragments: string[], into: MentionTally = emptyTa
       }
       const term = segment.hitTerm ?? '';
       const run = open as { terms: string[]; surface: string } | null;
-      // Within a passage any marked words next to each other; over the boundary of two passages only the same term.
-      if (run && (atStart ? !between.trim() && run.terms.at(-1) === term : BETWEEN_WORDS.test(between))) {
+      // Over the boundary of two passages only the same token: a name that the boundary cut.
+      const last = run?.terms.at(-1) ?? '';
+      if (run && (atStart ? !between.trim() && last === term && (LINK_TOKEN.test(term) || CLASS_TOKEN.test(term)) : joinsRun(last, term, between))) {
         run.surface += ` ${segment.surface}`;
         if (!run.terms.includes(term)) run.terms.push(term);
       } else {
@@ -115,6 +139,8 @@ export interface CorpusCount {
   /** 95% confidence interval (estimate mode only). */
   interval?: [number, number];
   documentsCounted: number;
+  /** Documents with more marked passages than are read: their mentions are a lower bound. */
+  capped: number;
   tally: MentionTally;
   perDocument: CountedDocument[];
 }
@@ -125,6 +151,7 @@ const SOURCE = ['id', 'identifier', 'title', DATE_BEGIN, 'settlement'];
 export async function countExact(query: EsQuery, documents: number, batch = 100): Promise<CorpusCount> {
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];
+  let capped = 0;
   let after: unknown[] | undefined;
   for (;;) {
     const data = await esSearch<Record<string, string>>('documents', {
@@ -137,6 +164,7 @@ export async function countExact(query: EsQuery, documents: number, batch = 100)
     });
     const hits = data.hits.hits as Array<(typeof data.hits.hits)[number] & { sort?: unknown[] }>;
     for (const hit of hits) {
+      if ((hit.highlight?.annotatedText?.length ?? 0) >= MAX_FRAGMENTS) capped += 1;
       const docTally = tallyFragments(hit.highlight?.annotatedText ?? []);
       mergeTally(tally, docTally);
       perDocument.push({ ...pick(hit._source), mentions: docTally.total });
@@ -145,7 +173,7 @@ export async function countExact(query: EsQuery, documents: number, batch = 100)
     after = hits.at(-1)?.sort;
     if (!after) break;
   }
-  return { mode: 'exact', documents, mentions: tally.total, documentsCounted: perDocument.length, tally, perDocument };
+  return { mode: 'exact', documents, mentions: tally.total, documentsCounted: perDocument.length, capped, tally, perDocument };
 }
 
 /**
@@ -163,7 +191,9 @@ export async function countEstimate(query: EsQuery, documents: number, sampleSiz
   });
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];
+  let capped = 0;
   for (const hit of data.hits.hits) {
+    if ((hit.highlight?.annotatedText?.length ?? 0) >= MAX_FRAGMENTS) capped += 1;
     const docTally = tallyFragments(hit.highlight?.annotatedText ?? []);
     mergeTally(tally, docTally);
     perDocument.push({ ...pick(hit._source), mentions: docTally.total });
@@ -180,6 +210,7 @@ export async function countEstimate(query: EsQuery, documents: number, sampleSiz
     mentions: point,
     interval: [Math.max(tally.total, Math.round(point - half)), Math.round(point + half)],
     documentsCounted: n,
+    capped,
     tally,
     perDocument,
   };

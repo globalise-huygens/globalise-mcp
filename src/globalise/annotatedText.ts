@@ -84,10 +84,15 @@ function signature(span: Span): string {
 /** Between two words of one name: spaces, at most one line break. */
 export const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
 
+/** Whether a span is linked to a record or a concept: then its words are one thing, also over a line break. */
+const isLinked = (span: Span): boolean => RECORD_LINKS.some((link) => span.tokens[link]?.length) || !!span.tokens.thesaurus?.length;
+
 /**
  * Merges neighbouring spans with the same tags (and the same hit), separated only by white space,
  * into one: `[Kaap](…place:X) [de](…) [Goede](…) [Hoop](…)` is one mention of X. Two different
- * names of the same kind written right after each other become one as well.
+ * names of the same kind written right after each other on a line become one as well: the index
+ * has no mark for where a name ends. Over a line break only words that are linked to the same
+ * record or concept are joined: a list with a name per line stays a name per line.
  */
 export function mergeRuns(segments: Segment[]): Segment[] {
   const out: Segment[] = [];
@@ -95,7 +100,7 @@ export function mergeRuns(segments: Segment[]): Segment[] {
     const segment = segments[i];
     const previous = out.at(-1);
     const gap = out.at(-2);
-    if (typeof segment !== 'string' && typeof previous === 'string' && gap && typeof gap !== 'string' && BETWEEN_WORDS.test(previous) && previous.length > 0 && signature(gap) === signature(segment)) {
+    if (typeof segment !== 'string' && typeof previous === 'string' && gap && typeof gap !== 'string' && BETWEEN_WORDS.test(previous) && previous.length > 0 && (isLinked(segment) || !previous.includes('\n')) && signature(gap) === signature(segment)) {
       out.pop();
       out[out.length - 1] = { ...gap, surface: gap.surface + previous + segment.surface };
       continue;
@@ -223,6 +228,8 @@ export interface Counted {
 }
 
 export interface EntitySummary {
+  /** How many different records, concepts and unlinked names the text has, per kind: the lists below are the most mentioned of them. */
+  totals: Record<RecordLink | 'concepts' | 'unlinkedPersonNames', number>;
   /** The records that mentions are linked to, per kind: place, person, ship, group (organisation), polity. */
   linked: Record<RecordLink, Counted[]>;
   /** The concepts that mentions are linked to. */
@@ -263,6 +270,7 @@ export function summariseEntities(segments: Segment[], limit = 50): EntitySummar
   const sorted = (counts: Record<string, number>) => Object.fromEntries(Object.entries(counts).sort((a, b) => b[1] - a[1]));
 
   return {
+    totals: { ...(Object.fromEntries(RECORD_LINKS.map((link) => [link, linked[link].size])) as Record<RecordLink, number>), concepts: concepts.size, unlinkedPersonNames: names.size },
     linked: Object.fromEntries(RECORD_LINKS.map((link) => [link, ranked(linked[link])])) as Record<RecordLink, Counted[]>,
     concepts: ranked(concepts),
     unlinkedPersonNames: [...names.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([surface, count]) => ({ surface, count })),

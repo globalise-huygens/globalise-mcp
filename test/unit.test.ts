@@ -5,7 +5,7 @@ import { namePatternClause, periodClause, yearSpan } from '../src/globalise/reco
 import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts';
 import { anyToken, compile, linkedQuery, lookupKey, nothingResolved, type Resolved } from '../src/globalise/compile.ts';
 import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, type Node } from '../src/globalise/query.ts';
-import { withNames } from '../src/globalise/lookup.ts';
+import { resembles, withNames } from '../src/globalise/lookup.ts';
 import { definitionOf, recordPage } from '../src/globalise/referenceContext.ts';
 import { expandableWords, withVariants } from '../src/globalise/variants.ts';
 import { categoryToken, countParts, EVENT_TYPES, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
@@ -128,6 +128,23 @@ describe('annotated text: a token per word', () => {
     const tally = tallyFragments(['door [Hendrick](_hit_term=hendrick&ner%3APerson) [Swaardecroon](_hit_term=swaardecroon&ner%3APerson) en [hendrick](_hit_term=hendrick), [Swaardecroon](_hit_term=swaardecroon)']);
     expect(tally.total).toBe(3);
     expect(tally.bySurface.get('hendrick swaardecroon')).toBe(1);
+  });
+
+  it('counts as one mention what is one thing, and no more', () => {
+    const name = (word: string) => `[${word}](_hit_term=nerClass%3Aper_name&ner%3APerson&nerClass%3Aper_name)`;
+    const linked = (word: string, id: string) => `[${word}](_hit_term=person%3A${id}&ner%3APerson&nerClass%3Aper_name&person%3A${id})`;
+    const word = (text: string, term = text.toLowerCase()) => `[${text}](_hit_term=${term})`;
+    // The same plain word twice is two mentions; the different words of a phrase are one.
+    expect(tallyFragments([`${word('paard')} ${word('paard')} en ${word('wilde')} ${word('paarden')}`]).total).toBe(3);
+    // Names without a link: one mention on a line, a mention per line in a list.
+    expect(tallyFragments([`${name('Jan')} ${name('Pietersz')}\n${name('Claes')} ${name('Jansz')}\n${name('Dirck')}`]).total).toBe(3);
+    // Words linked to the same person are one mention, also over a line break; another person is another mention.
+    expect(tallyFragments([`${linked('Hendrick', 'Person_1')}\n${linked('Swaardecroon', 'Person_1')} ${linked('Coen', 'Person_2')}`]).total).toBe(2);
+    // A word next to a name that the search also asks for is a mention of its own.
+    expect(tallyFragments([`${linked('Batavia', 'x').replace(/person/g, 'place')} ${word('timmerman')}`]).total).toBe(2);
+    // The text that is shown follows the same rule.
+    const unlinked = (text: string) => `[${text}](ner%3APerson&nerClass%3Aper_name)`;
+    expect(summariseEntities(parseAnnotated(`${unlinked('Jan')} ${unlinked('Pietersz')}\n${unlinked('Claes')} ${unlinked('Jansz')}`)).unlinkedPersonNames.map((n) => n.surface)).toEqual(['Jan Pietersz', 'Claes Jansz']);
   });
 
   it('gives a viewer query with the whole name, not its single words', () => {
@@ -312,7 +329,7 @@ describe('query language', () => {
 
   it('searches a picked record by its names as well, when asked', () => {
     const names = (field: string, id: string, recorded: string[], linkedSpellings: string[] = []) =>
-      new Map([[lookupKey(field, { type: 'entity', field, id, label: 'x' }), { field, id, label: 'x', recorded, linkedSpellings }]]);
+      new Map([[lookupKey(field, { type: 'entity', field, id, label: 'x' }), { field, id, label: 'x', recorded, linkedSpellings, otherLinkedSpellings: [] }]]);
     const person = names('person', 'person:Person_1', ['Jan Coen'], ['ian coen']);
     expect(toQuery(withNames(tree('(@{person|person%3APerson_1|x} event:Arriving)~5 year:1700')!, person))).toBe(
       '(person:(@{person|person%3APerson_1|x} OR "Jan Coen" OR "ian coen") event:Arriving)~5 year:1700',
@@ -326,11 +343,19 @@ describe('query language', () => {
     expect(JSON.stringify(compile(tree(written)))).toBe(JSON.stringify(compile(withNames(tree('@{person|person%3APerson_1|x}')!, person))));
     expect(JSON.stringify(compile(tree(written)))).toContain('"query":"person:Person_1","analyzer":"keyword"');
     expect(withNames(tree('@{place|place%3AGLOB_1|x}')!, person)).toEqual(tree('@{place|place%3AGLOB_1|x}'));
+    // A spelling that the text links to a record is searched by name only when it looks like a name of the record.
+    const java = ['Java', 'Groot Java'];
+    expect(['java', 'Iava', 'groot iava'].every((spelling) => resembles(spelling, java))).toBe(true);
+    expect(['jappan', 'iafna', 'javaanse', 'gane', 'iaar biba'].some((spelling) => resembles(spelling, java))).toBe(false);
+    expect(resembles('Zwaerdecroon', ['Hendrick Swaardecroon'])).toBe(true);
+    expect(resembles('henric zwaardekroon', ['Hendrick Swaardecroon'])).toBe(true);
+    expect(resembles('Jan Coen', ['Hendrick Swaardecroon'])).toBe(false);
+    expect(['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie'].every((spelling) => resembles(spelling, ['Verenigde Oostindische Compagnie', 'VOC']))).toBe(true);
   });
 
   it('gives the plain words their spelling variants, and nothing else', () => {
     const query = tree('paard (zadel Peper)~5 "ezel" person:jan slav* 1680 batavia NOT IN place translation:(horse) NOT muil')!;
-    expect(expandableWords(query)).toEqual(['paard', 'zadel', 'peper', 'muil']);
+    expect(expandableWords(query)).toEqual(['paard', 'zadel', 'Peper', 'muil']);
     const variants = new Map([['paard', ['paerd', 'peerd']], ['peper', ['peeper']]]);
     expect(toQuery(withVariants(query, variants))).toBe(
       '(paard OR "paerd" OR "peerd") (zadel Peper OR "peeper")~5 "ezel" person:jan slav* 1680 batavia NOT IN place:* translation:horse NOT muil',
@@ -399,8 +424,10 @@ describe('locateQuote', () => {
     expect(locateQuote(words, 'van alle zoodanige dranken')?.matchedWords).toBe(3);
   });
 
-  it('returns null when the passage is absent', () => {
+  it('returns null when the passage is absent, or when one word of two is found', () => {
     expect(locateQuote(words, 'peper en nagelen')).toBeNull();
+    expect(locateQuote(words, 'alle peper')).toBeNull();
+    expect(locateQuote(words, 'alle soodanige')?.matchedWords).toBe(2);
   });
 });
 

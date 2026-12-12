@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mapViewerToolMeta } from '../apps/mapViewer.ts';
 import { config } from '../config.ts';
-import { countParts, settlementPlace } from '../globalise/documentFields.ts';
+import { countParts, SETTLEMENT_TABLE_INDEX, settlementPlace } from '../globalise/documentFields.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
 import {
   anyPlaceClause,
@@ -111,9 +111,15 @@ export function registerMapDocuments(server: McpServer) {
 async function placesOfWriting(args: Args) {
   const [built, graph] = await Promise.all([buildFromArgs(args), placeGraph()]);
   const settlementsOf = async (query: Record<string, unknown>) => {
-    const data = await esSearch('documents', { size: 0, track_total_hits: true, query, aggs: { s: { terms: { field: 'settlement', size: 2000 } } } });
+    const data = await esSearch('documents', {
+      size: 0,
+      track_total_hits: true,
+      query,
+      // A document without a place of writing has an empty settlement.
+      aggs: { s: { terms: { field: 'settlement', size: 2000 } }, known: { filter: { bool: { must: [{ exists: { field: 'settlement' } }], must_not: [{ term: { settlement: '' } }] } } } },
+    });
     const counted = countParts((data.aggregations?.s?.buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) })));
-    return { total: data.hits.total.value, counted };
+    return { total: data.hits.total.value, known: Number(data.aggregations?.known?.doc_count ?? 0), counted };
   };
   const [result, corpus] = await Promise.all([settlementsOf(built.query), settlementsOf({ match_all: {} })]);
   const corpusCount = new Map(corpus.counted.map((c) => [c.value, c.count]));
@@ -139,7 +145,7 @@ async function placesOfWriting(args: Args) {
     points: 'places_of_writing',
     title: `${mapTitle(args)} · places of writing`,
     matching_documents: result.total,
-    documents_with_a_place_of_writing: result.counted.reduce((sum, c) => sum + c.count, 0),
+    documents_with_a_place_of_writing: result.known,
     places_on_map: placed.length,
     places: placed,
     places_without_coordinates: { total: rows.length - placed.length, top: rows.filter((r) => !('lat' in r)).slice(0, 15) },
@@ -150,8 +156,10 @@ async function placesOfWriting(args: Args) {
     ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
     ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
     ...(built.referenceData ? { reference_data: built.referenceData } : {}),
+    ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
+    place_data_explanation: placeDataExplanation(true),
     how_to_read:
-      'Each point is a settlement that matching documents were sent from (the settlement field, by name); documents = matching documents sent from it (a document from several settlements counts at each); per_1000_corpus_documents = documents / all documents sent from it × 1000. The point is the place record that the records of its documents name as where they were made. Documents without a place of writing are not on the map (about a third of the corpus).',
+      `Each point is a settlement that matching documents were sent from (the settlement field, by name); documents = matching documents sent from it (a document from several settlements counts at each, so the points add up to more than documents_with_a_place_of_writing); per_1000_corpus_documents = documents / all documents sent from it × 1000. The point is the place record that the records of its documents name as where they were made (a table read from those records for the index ${SETTLEMENT_TABLE_INDEX}${SETTLEMENT_TABLE_INDEX === config.documentsIndex ? '' : `; this server searches ${config.documentsIndex}, so a settlement that is new there has no point`}). Documents without a place of writing are not on the map (matching_documents − documents_with_a_place_of_writing).`,
     provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`, PLACE_SOURCE], [...built.caveats, CAVEATS.documents, CAVEATS.coverage], [graph.indexVersion, await indexVersion('documents')]),
   };
 }

@@ -3,7 +3,7 @@
 
 import { config } from '../config.ts';
 import { fetchJson, UpstreamError, withUpstreamSlot } from '../util/http.ts';
-import { iiifImageUrl, scanRef, viewerUrlForScan, type ScanRef } from './ids.ts';
+import { iiifImageUrl, type ScanRef } from './ids.ts';
 import { labelOf } from './linkedart.ts';
 
 type Obj = Record<string, any>;
@@ -124,7 +124,9 @@ export function alignWords(words: string[], quote: string): { start: number; end
     }
     if (score > best.score) best = { start, end: i - 1, score };
   }
-  if (best.start < 0 || best.score < Math.max(1, Math.ceil(target.length / 2))) return null;
+  // A quote of one or two words is found as a whole; of a longer one six words in ten (HTR noise).
+  const needed = target.length <= 2 ? target.length : Math.ceil(target.length * 0.6);
+  if (best.start < 0 || best.score < needed) return null;
   return { ...best, quoteWords: target.length };
 }
 
@@ -182,10 +184,15 @@ export interface PageAnnotation {
   htr: { start: number; end: number } | null;
 }
 
-/** Entity and event annotations on one scan, flattened. */
-export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]> {
+/** Entity and event annotations on one scan, flattened; `notRead` names a kind that could not be read (not: has none). */
+export async function scanAnnotations(scanId: string): Promise<{ annotations: PageAnnotation[]; notRead: string[] }> {
+  const notRead: string[] = [];
   const load = (kind: 'entities' | 'events') =>
-    fetchJson<Obj>(`${config.dataBase}/annotations:${kind}:${scanId}`).catch(() => ({ items: [] }) as Obj);
+    fetchJson<Obj>(`${config.dataBase}/annotations:${kind}:${scanId}`).catch((error: unknown) => {
+      // A scan without annotations of a kind has no page of them: that is none, not a failure.
+      if (!(error instanceof UpstreamError && error.status === 404)) notRead.push(`${kind} (${error instanceof Error ? error.message : String(error)})`);
+      return { items: [] } as Obj;
+    });
   const [entities, events] = await Promise.all([load('entities'), load('events')]);
   const flatten = (page: Obj, kind: PageAnnotation['kind']): PageAnnotation[] =>
     asArray<Obj>(page.items).map((anno) => {
@@ -209,25 +216,22 @@ export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]>
         htr,
       };
     });
-  return [...flatten(entities, 'entity'), ...flatten(events, 'event')];
+  return { annotations: [...flatten(entities, 'entity'), ...flatten(events, 'event')], notRead };
 }
 
 const GLOBALISE_URI = /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//;
 
+// The records and concepts that an annotation is linked to. What it is classified as (the concept
+// of its type: Place, Date) is its type, not a link.
 function collectUris(node: unknown, out = new Set<string>(), depth = 0): string[] {
   if (depth > 8 || !node || typeof node !== 'object') return [...out];
   if (Array.isArray(node)) node.forEach((n) => collectUris(n, out, depth + 1));
   else {
     const id = (node as Obj).id;
     if (typeof id === 'string' && GLOBALISE_URI.test(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
-    Object.values(node as Obj).forEach((v) => collectUris(v, out, depth + 1));
+    for (const [key, value] of Object.entries(node as Obj)) if (key !== 'classified_as') collectUris(value, out, depth + 1);
   }
   return [...out];
-}
-
-export function scanLinks(scanId: string) {
-  const ref = scanRef(scanId);
-  return ref ? { ref, viewer: viewerUrlForScan(scanId) } : null;
 }
 
 /** Downloads a (scaled) scan image for multimodal models. */

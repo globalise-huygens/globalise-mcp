@@ -19,7 +19,7 @@ import type { IndexKey } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
 import { linkedQuery, lookupKey, nothingResolved, type Resolved } from './compile.ts';
 import { ENTITY_CLASSES, fieldOf, findEventToken, languageCode, languageName, recordOf, settlementParts, type FieldSearch } from './documentFields.ts';
-import { esSearch } from './es.ts';
+import { countBody, countOf, esMsearch, esSearch } from './es.ts';
 import { esId, localId, parseId, type EntityKind } from './ids.ts';
 import { resolveRegion, type RegionSpec } from './places.ts';
 import { countEstimate } from './mentions.ts';
@@ -64,6 +64,8 @@ export async function resolveConcept(value: string): Promise<{ id: string; label
 // not searched with a part of them.
 const MAX_CONCEPTS = 1000;
 const MAX_RECORDS = 300;
+// More values that are looked up than anyone writes; a query with more is not a search (as in the portal).
+const MAX_LOOKUPS = 50;
 
 /** Concepts at or below any of these, at any level of a way through the thesaurus. */
 const atOrBelow = (ids: readonly string[]) => ({ bool: { should: ids.map((id) => ({ match_phrase: { conceptPath: esId('thesaurus', id) } })), minimum_should_match: 1 } });
@@ -213,10 +215,30 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
   const labels = new Map<IndexKey, Map<string, string | null>>(
     await Promise.all([...recordIds].map(async ([index, ids]) => [index, await labelsFor(index, ids).catch(() => new Map<string, string | null>())] as const)),
   );
+  // An id that the reference data does not have is no record: said, not searched as one. (When a
+  // text is linked to it all the same, it is searched, with a note.)
+  const unknown: Array<{ kind: EntityKind; id: string; index: IndexKey }> = [];
+  rewrite(input, (node, field) => {
+    const found = idOf(node, field);
+    if (found && labels.get(found.index)?.get(found.id) === null && !unknown.some((u) => u.kind === found.kind && u.id === found.id)) unknown.push(found);
+    return node;
+  });
+  const linkedToUnknown = new Map<string, number>();
+  if (unknown.length) {
+    const counts = await esMsearch(unknown.map(({ kind, id }) => ({ index: 'documents' as const, body: countBody(linkedQuery(kind, id) ?? { match_none: {} }) })));
+    unknown.forEach(({ kind, id }, at) => linkedToUnknown.set(esId(kind, id), countOf(counts[at])));
+    const none = unknown.filter(({ kind, id }) => !linkedToUnknown.get(esId(kind, id)));
+    if (none.length) {
+      throw new Error(`The reference data has no record with the id ${none.map(({ id }) => id).join(', ')}, and no text is linked to it. Find the id of a person, place, ship, organisation, polity or concept with search_reference_data.`);
+    }
+  }
   const tree = rewrite(input, (node, field) => {
     const found = idOf(node, field);
     return found ? { type: 'entity', field: field!, id: esId(found.kind, found.id), label: labels.get(found.index)?.get(found.id) ?? found.id } : node;
   });
+
+  const lookups = leaves(tree).filter(({ field, node }) => field && ['concept', 'link', 'region'].includes(fieldOf(field).search.by) && node.type !== 'any' && node.type !== 'year').length;
+  if (lookups > MAX_LOOKUPS) throw new Error(`A query can have ${MAX_LOOKUPS} concepts, polities and regions that are looked up at most; this one has ${lookups}.`);
 
   // 2. What each value stands for.
   const seen = new Set<string>();
@@ -235,7 +257,11 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
       switch (search.by) {
         case 'mention':
           if (node.type === 'entity') {
-            note({ resolvedTo: `${node.label} (${localId(node.id)})`, method: `by identity: the words that the text links to this record, in any spelling${search.linkedInClasses ? `, where they are tagged as ${classes(search)}` : ''}; mentions that were not linked to it are missed` });
+            const withoutRecord = linkedToUnknown.get(node.id);
+            note({
+              resolvedTo: withoutRecord ? `${localId(node.id)}: the reference data has no record with this id, but ${withoutRecord} documents are linked to it` : `${node.label} (${localId(node.id)})`,
+              method: `by identity: the words that the text links to this record, in any spelling${search.linkedInClasses ? `, where they are tagged as ${classes(search)}` : ''}; mentions that were not linked to it are missed`,
+            });
           } else {
             note({ method: `by name: these words inside a mention tagged as ${classes(search)}, linked or not, in this spelling only${search.link ? `; for every spelling of one ${search.link === 'group' ? 'organisation' : search.link}, give its id (search_reference_data)` : ''}` });
           }
@@ -253,11 +279,14 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           const ids = concepts.map((concept) => concept.id);
           const withNarrower = search.inText ? await conceptsWithBelow(ids) : ids;
           resolved.concepts.set(key, { ids, withNarrower });
-          const where = search.inText ? 'where a word of the text is linked to one of them' : 'by the type of the document';
+          const which = node.type === 'entity' ? 'this concept' : `every concept with this label${search.roots ? ` among the concepts of ${name}:` : ''}`;
           const asWords = node.type !== 'entity' && search.classes ? `; also the word itself inside a mention tagged as ${classes(search)}` : '';
           return void note({
             resolvedTo: concepts.length ? listed(concepts) : 'no concept with this label',
-            method: `${node.type === 'entity' ? 'this concept' : `every concept with this label${search.roots ? ` among the concepts of ${name}:` : ''}`}, with the ${withNarrower.length - ids.length || 'no'} concept(s) below ${ids.length === 1 ? 'it' : 'them'}, ${where}${asWords}`,
+            method: search.inText
+              ? `${which}, with the ${withNarrower.length - ids.length || 'no'} concept(s) below ${ids.length === 1 ? 'it' : 'them'} (browse_concepts lists them), where a word of the text is linked to one of them${asWords}`
+              // The document has the way to its type, so a type is found with every type below it.
+              : `${which}, as the type of the document, with every type below ${ids.length === 1 ? 'it' : 'them'}`,
           });
         }
         case 'region': {
@@ -298,8 +327,10 @@ export interface RecordNames {
   label: string;
   /** The names of the record in the reference data. */
   recorded: string[];
-  /** The spellings that the text links to the record, most frequent first: its variants as they are written. */
+  /** The spellings that the text links to the record and that look like one of its names, most frequent first: its variants as they are written. */
   linkedSpellings: string[];
+  /** The other spellings that the text links to it: as likely a wrong link as a variant, so not searched. */
+  otherLinkedSpellings: string[];
 }
 
 const MAX_SPELLINGS = 25;
@@ -311,10 +342,39 @@ const letters = (name: string) => (name.match(/\p{L}/gu) ?? []).length;
 const namedRecord = (search: FieldSearch): IndexKey | null =>
   (search.by === 'mention' && search.link && !search.linkedInClasses) || search.by === 'link' ? (recordOf(search)?.index ?? null) : null;
 
+/** How many letters two words differ (Levenshtein). */
+function difference(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j += 1) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+
+const wordsOf = (name: string) => name.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+/**
+ * Whether a spelling looks like a name: each of its words of four letters or more is a word of
+ * one of the names, give or take a letter in four (Zwaerdecroon for Swaardecroon, a surname
+ * alone), or the start or the end of one (Comp for Compagnie, Oost Jndische for Oostindische).
+ * Not Jappan for Java, and not a word that is derived from a name (Javaanse).
+ */
+export function resembles(spelling: string, names: string[]): boolean {
+  const known = [...new Set(names.flatMap(wordsOf))];
+  const words = wordsOf(spelling).filter((word) => word.length >= 4);
+  const alike = (word: string, name: string) => difference(word, name) <= Math.floor(Math.max(word.length, name.length) / 4);
+  const partOf = (word: string, name: string) => name.length > word.length && [name.slice(0, word.length), name.slice(-word.length)].some((part) => difference(word, part) <= Math.floor(word.length / 4));
+  return words.length > 0 && words.every((word) => known.some((name) => alike(word, name) || partOf(word, name)));
+}
+
 /**
  * The names to search a record by: those of its record, and the spellings that the text links to
- * it in a random sample of its documents (a spelling that is linked once only is left out: it is
- * as likely a wrong link as a variant).
+ * it in a random sample of its documents, where they look like one of those names. The linking is
+ * automatic: a spelling that is linked to a record can be another name altogether (Jappan to
+ * Java), and searching it by name would find that other thing. A spelling that is linked once
+ * only is left out.
  */
 async function namesOfRecord(field: string, id: string, label: string, index: IndexKey): Promise<RecordNames> {
   const linked = linkedQuery(parseId(id)?.kind ?? 'document', localId(id));
@@ -327,9 +387,9 @@ async function namesOfRecord(field: string, id: string, label: string, index: In
   const spellings = [...(sample?.tally.bySurface ?? [])]
     .filter(([spelling, count]) => count > 1 && letters(spelling) >= 4 && !known.has(spellingKey(spelling)))
     .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_SPELLINGS)
     .map(([spelling]) => spelling);
-  return { field, id, label, recorded: names, linkedSpellings: spellings };
+  const alike = spellings.filter((spelling) => resembles(spelling, names));
+  return { field, id, label, recorded: names, linkedSpellings: alike.slice(0, MAX_SPELLINGS), otherLinkedSpellings: spellings.filter((spelling) => !alike.includes(spelling)).slice(0, MAX_SPELLINGS) };
 }
 
 /** The names of every record that a query picks by id, by the key of its value in the query. */

@@ -56,7 +56,7 @@ export const documentFilterShape = {
     .enum(['links', 'links_and_names'])
     .default('links')
     .describe(
-      'How a record that is given by id (a person, place, ship, organisation or polity, in entities or after its field) is found. links: only the mentions that the Globalise data links to that record, in any spelling; this relies on the automatic linking. links_and_names: also its names (those of its record, and the spellings that the text links to it elsewhere) as words inside a tagged name, linked or not; this finds mentions that were not linked, and other persons, places or ships with the same name. This is the user\'s choice: the answer gives the number of documents for both in record_matching; tell the user and ask which they want.',
+      'How a record that is given by id (a person, place, ship, organisation or polity, in entities or after its field) is found. links: only the mentions that the Globalise data links to that record, in any spelling; this relies on the automatic linking. links_and_names: also its names (those of its record, and the spellings that the text links to it in a sample of its documents, where they look like one of those names) as words inside a tagged name, linked or not; this finds mentions that were not linked, and other persons, places or ships with the same name. This is the user\'s choice: the answer gives the number of documents for both in record_matching; tell the user and ask which they want.',
     ),
   spelling_variants: z
     .boolean()
@@ -68,7 +68,7 @@ export const documentFilterShape = {
   region_applies_to: z
     .enum(['mentions', 'place_of_writing', 'either'])
     .default('mentions')
-    .describe('mentions: the text mentions a place in the region (linked place tags); place_of_writing: the settlement field names a place in the region (name match); either.'),
+    .describe('mentions: the text mentions a place in the region (linked place tags); place_of_writing: the document was sent from a settlement whose place is in the region (35 settlements; a third of the documents has none); either.'),
 };
 
 export type DocumentFilterArgs = {
@@ -179,6 +179,8 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   const searchedPlaces = new Set<string>([...resolved.regions.values()].flat());
   let regionSettlements: string[] | undefined;
   const notInLink: string[] = [];
+  // What the link holds in place of a region: the settlements of a region as place of writing.
+  let linkedRegion: Node | null = null;
   if (hasRegion(args.region)) {
     const scope = args.region_applies_to ?? 'mentions';
     const mentions = scope === 'place_of_writing' ? null : await regionIds(args.region);
@@ -191,8 +193,9 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
         field: 'region (place of writing)',
         input: JSON.stringify(args.region),
         resolvedTo: settlements.length ? settlements.join(' | ') : 'no place of writing matches',
-        method: 'places of writing (settlement field, by name) whose place record is in the region, or whose name equals a spelling of a place in it (homonyms can match); documents sent from several settlements count for each',
+        method: 'the settlements (places of writing) whose place record is in the region, or overlaps a place in it; a document that was sent from several settlements is found by each',
       });
+      if (scope === 'place_of_writing' && settlements.length) linkedRegion = { type: 'field', field: 'settlement', clause: settlements.length > 1 ? { type: 'or', clauses: settlements.map(valueOf) } : valueOf(settlements[0]) };
     }
     if (mentions) {
       resolutions.push(mentions.resolution);
@@ -200,7 +203,8 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
     }
     const inText = mentions ? anyPlaceClause(mentions.ids) : null;
     must.push(inText && written ? { bool: { should: [inText, written], minimum_should_match: 1 } } : (inText ?? written)!);
-    notInLink.push(`region ${JSON.stringify(args.region)}${scope === 'mentions' ? '' : ` (${scope.replace(/_/g, ' ')})`}: the portal has no regions; the link searches without it`);
+    // The settlements of a region are a search of the portal too: the link has them.
+    if (!linkedRegion) notInLink.push(`region ${JSON.stringify(args.region)}${scope === 'mentions' ? '' : ` (${scope.replace(/_/g, ' ')})`}: the portal has no regions; the link searches without it`);
   }
   const toQuery = (of: Node | null): Query => {
     const all = [...(of ? [compile(of, resolved)] : []), ...must];
@@ -229,9 +233,10 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
         field: record.field,
         names_of_the_record: record.recorded,
         spellings_linked_to_it_in_the_text: record.linkedSpellings,
+        ...(record.otherLinkedSpellings.length ? { linked_spellings_not_searched: record.otherLinkedSpellings } : {}),
       })),
       what_each_finds: [RECORD_MATCHING.links, RECORD_MATCHING.links_and_names],
-      names_note: 'names_of_the_record are those of the reference data; spellings_linked_to_it_in_the_text are how linked mentions of it are written in a random sample of 100 of its documents (most frequent first; those seen once are left out). With links_and_names each is searched as words inside a tagged name.',
+      names_note: 'names_of_the_record are those of the reference data. spellings_linked_to_it_in_the_text are how linked mentions of it are written in a random sample of 100 of its documents (most frequent first; those seen once are left out), where the spelling looks like one of its names: with links_and_names each of both is searched as words inside a tagged name. linked_spellings_not_searched are linked to it in that sample too, but look like no name of the record: wrong links (another place or person), or words derived from the name. They are found by the links, not searched by name.',
       ask_the_user: RECORD_MATCHING.ask,
     };
   }
@@ -244,7 +249,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
           used: variants.size > 0,
           source: VARIANTS_SOURCE,
           ...(variantsFailed ? { failed: `The variants could not be asked for (${variantsFailed}): the words were searched as written.` } : {}),
-          variants: Object.fromEntries(words.map((word) => [word, variants.get(word) ?? []])),
+          variants: Object.fromEntries(words.map((word) => [word, variants.get(word.toLowerCase()) ?? []])),
           ...(variants.size ? { documents_found: { as_written: found('as_written'), with_variants: found('with_variants') } } : {}),
           note: 'Each word was searched as written or as any of its variants. The variants are suggestions from a lexicon and from word embeddings, not checked for this query: some are inflections or other words (zadelmaker for zadel). Look at the spellings in the snippets (count_mentions lists them with their numbers); to search a selection, write the words yourself with OR and leave spelling_variants out. Tell the user that variants were searched, and how many documents they add.',
         };
@@ -291,6 +296,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
 
   const placeExplanation = await explainPlaces({ criteria, region: args.region, scope: args.region_applies_to, regionSettlements, withNames: matching === 'links_and_names' });
   // The portal adds the variants itself: the link holds the words as they were written.
-  const portal = portalSearch({ tree: chosen, notInLink, withVariants: variants.size > 0 });
-  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal, hasRegion: region };
+  const inLink = [chosen, linkedRegion].filter((part): part is Node => part !== null);
+  const portal = portalSearch({ tree: inLink.length > 1 ? { type: 'and', clauses: inLink } : (inLink[0] ?? null), notInLink, withVariants: variants.size > 0 });
+  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal, hasRegion: region && !linkedRegion };
 }

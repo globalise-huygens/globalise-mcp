@@ -12,7 +12,10 @@ import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './d
 type Args = DocumentFilterArgs & { max_exact_documents?: number; sample_size?: number; top_documents?: number };
 
 const WHAT_COUNTS =
-  'A mention is one occurrence in the transcription of what the search asks for: a word, a phrase, a tagged name, a mention linked to a record or concept, an event. The index marks every word that matched; a run of marked words with only white space between them is one mention (a name of four words is one). For words near each other, ( … )~N, only the words of a match are marked. Counts come from the search highlighter.';
+  'A mention is one occurrence in the transcription of what the search asks for: a word, a phrase, a tagged name, a mention linked to a record or concept, an event. The index marks every word that matched, one by one, and has no mark for where a name starts and ends. Marked words next to each other are counted as one mention when they are one thing: words linked to the same record or concept (a name of four words is one, also over a line break), words tagged as the same class on one line (so two names right after each other on a line are one mention, and a list with a name per line is a mention per line), and the different words of a phrase. The same plain word twice is two mentions. For words near each other, ( … )~N, only the words of a match are marked. A document is read to its first 10,000 marked passages: a total with capped_documents is a lower bound. Counts come from the search highlighter.';
+
+const TERMS_LISTED = 20;
+const SPELLINGS_LISTED = 40;
 
 export function registerCountMentions(server: McpServer) {
   server.registerTool(
@@ -43,7 +46,7 @@ export function registerCountMentions(server: McpServer) {
       const documents = total.hits.total.value;
       const maxExact = args.max_exact_documents ?? 500;
       const result: CorpusCount = documents === 0
-        ? { mode: 'exact', documents: 0, mentions: 0, documentsCounted: 0, tally: { total: 0, byTerm: new Map(), bySurface: new Map() }, perDocument: [] }
+        ? { mode: 'exact', documents: 0, mentions: 0, documentsCounted: 0, capped: 0, tally: { total: 0, byTerm: new Map(), bySurface: new Map() }, perDocument: [] }
         : documents <= maxExact
           ? await countExact(built.query, documents)
           : await countEstimate(built.query, documents, Math.min(args.sample_size ?? 300, documents));
@@ -66,8 +69,12 @@ export function registerCountMentions(server: McpServer) {
         per_document: counts.length
           ? { mean: round(result.tally.total / counts.length), median: counts[Math.floor(counts.length / 2)], max: counts.at(-1), ...(exact ? {} : { based_on: 'sample' }) }
           : null,
-        by_query_term: await labelled(topEntries(result.tally.byTerm, 20)),
-        spellings_found: topEntries(result.tally.bySurface, 40).map((e) => ({ spelling: e.key, mentions: e.count })),
+        ...(result.capped ? { capped_documents: `${result.capped} document(s) have more marked passages than are read (10,000 each): the number of mentions is at least what is given.` } : {}),
+        by_query_term: await labelled(topEntries(result.tally.byTerm, TERMS_LISTED)),
+        spellings_found: topEntries(result.tally.bySurface, SPELLINGS_LISTED).map((e) => ({ spelling: e.key, mentions: e.count })),
+        ...(result.tally.byTerm.size > TERMS_LISTED || result.tally.bySurface.size > SPELLINGS_LISTED
+          ? { lists_cut: `by_query_term has the ${TERMS_LISTED} most frequent of ${result.tally.byTerm.size} terms, spellings_found the ${SPELLINGS_LISTED} most frequent of ${result.tally.bySurface.size} spellings.` }
+          : {}),
         ...(exact && documents ? { by_decade: await byDecade(result) } : {}),
         top_documents: [...result.perDocument]
           .sort((a, b) => b.mentions - a.mentions)

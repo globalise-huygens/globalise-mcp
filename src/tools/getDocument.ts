@@ -24,6 +24,8 @@ type Args = {
 };
 
 const MAX_LOCATE_SCANS = 60;
+/** As many records, concepts and names per kind as the summary of a document lists. */
+const TAGGED_PER_KIND = 30;
 
 export function registerGetDocument(server: McpServer) {
   server.registerTool(
@@ -60,7 +62,7 @@ export function registerGetDocument(server: McpServer) {
       const maxChars = args.max_chars ?? 12_000;
       const text = full.slice(offset, offset + maxChars);
 
-      const entities = summariseEntities(segments, 30);
+      const entities = summariseEntities(segments, TAGGED_PER_KIND);
       const typeIds = (Array.isArray(s.type) ? s.type : s.type ? [s.type] : []).map((uri: unknown) => parseId(String(uri))?.id ?? localId(String(uri)));
       const languages = (Array.isArray(s.language) ? s.language : s.language ? [s.language] : []).map(String);
       const ids = (items: Counted[]) => items.map((item) => item.id);
@@ -104,6 +106,11 @@ export function registerGetDocument(server: McpServer) {
               },
         translation: translationPart(translations, scanIds, args.translation ?? 'none', args.translation_from_scan ?? 1, maxChars),
         tagged_entities: {
+          totals: {
+            places: entities.totals.place, persons: entities.totals.person, ships: entities.totals.ship, organisations: entities.totals.group, polities: entities.totals.polity,
+            concepts: entities.totals.concepts, person_names_without_a_record: entities.totals.unlinkedPersonNames,
+            note: `The number of different records, concepts and names in the whole text; each list below has the ${TAGGED_PER_KIND} most mentioned.`,
+          },
           places: labelled(entities.linked.place, placeLabels),
           persons: labelled(entities.linked.person, personLabels),
           ships: labelled(entities.linked.ship, shipLabels),
@@ -113,7 +120,7 @@ export function registerGetDocument(server: McpServer) {
           person_names_without_a_record: entities.unlinkedPersonNames,
           mentions_per_class: entities.classes,
           mentions_per_event_class: entities.events,
-          note: `places, persons, ships, organisations, polities and concepts = what the words of the text are linked to (ids for get_record and for search_documents), with the spellings linked and the number of mentions; a mention is a run of tagged words (the index tags every word of a name by itself). Classes: globalise_about topic data_model. ${RECORD_PAGES}`,
+          note: `places, persons, ships, organisations, polities and concepts = what the words of the text are linked to (ids for get_record and for search_documents), with the spellings linked and the number of mentions; a mention is a run of tagged words (the index tags every word of a name by itself; words on one line with the same tags are one mention, over a line break only when they are linked to the same record). Classes: globalise_about topic data_model. ${RECORD_PAGES}`,
         },
         scans: {
           count: scanIds.length,

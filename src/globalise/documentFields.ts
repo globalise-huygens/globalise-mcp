@@ -350,5 +350,8 @@ const SETTLEMENT_PLACES: Record<string, string> = Object.fromEntries(
   Object.entries(SETTLEMENT_FILE.settlements).map(([name, key]) => [name, key.replace(/^place:/, '')]),
 );
 
+/** The index that the table of settlements was read from. */
+export const SETTLEMENT_TABLE_INDEX: string = SETTLEMENT_FILE.index;
+
 /** The place id of a settlement (GLOB2_894_HUM_1 for Batavia), when known. */
 export const settlementPlace = (settlement: string): string | undefined => SETTLEMENT_PLACES[settlement];

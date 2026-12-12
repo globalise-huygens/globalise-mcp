@@ -37,10 +37,10 @@ function mapWords(node: Node, replace: (word: Extract<Node, { type: 'term' }>) =
   }
 }
 
-/** The plain words of a query that can have spelling variants, in small letters, the first fifty. */
+/** The plain words of a query that can have spelling variants, as they are written, the first fifty. */
 export function expandableWords(tree: Node | null): string[] {
   const words = new Set<string>();
-  if (tree) mapWords(tree, (word) => (words.add(word.value.toLowerCase()), word));
+  if (tree) mapWords(tree, (word) => (words.add(word.value), word));
   return [...words].slice(0, MAX_WORDS);
 }
 
@@ -48,19 +48,23 @@ interface Expansion {
   terms: Record<string, Array<{ expansions: string[]; scores?: number[]; source_id: string }>>;
 }
 
-/** The variants of words, per word in small letters; a word without variants is not in the answer. */
+/**
+ * The variants of words, per word in small letters; a word without variants is not in the answer.
+ * Kweepeer is asked for the words as they are written, as the portal asks: it knows other
+ * variants for Paard than for paard.
+ */
 export async function fetchVariants(words: string[]): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   if (!words.length) return out;
   const url = `${config.kweepeerBase}?${new URLSearchParams({ q: words.join(' '), include: MODULES })}`;
   const data = await fetchJson<Expansion>(url, { timeoutMs: TIMEOUT_MS });
-  const asked = new Set(words);
+  const asked = new Set(words.map((word) => word.toLowerCase()));
   for (const [term, sources] of Object.entries(data.terms ?? {})) {
     const word = term.toLowerCase();
     if (!asked.has(word)) continue;
     const variants = sources.flatMap(({ expansions, scores }) => (scores?.length === expansions.length ? expansions.filter((_, i) => scores[i] >= MIN_SCORE) : expansions));
-    // The index has its words in small letters: Paard is paard.
-    const distinct = [...new Set(variants.map((variant) => variant.trim().toLowerCase()))].filter((variant) => variant && variant !== word).sort();
+    // The index has its words in small letters: Paard is paard. A word written twice, with and without a capital, has the variants of both.
+    const distinct = [...new Set([...(out.get(word) ?? []), ...variants.map((variant) => variant.trim().toLowerCase())])].filter((variant) => variant && variant !== word).sort();
     if (distinct.length) out.set(word, distinct);
   }
   return out;
