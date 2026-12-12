@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { gzipSync } from 'node:zlib';
 import { config } from '../config.ts';
 import { LruCache } from './cache.ts';
@@ -30,12 +31,30 @@ export function encodeBody(body: string, url = ''): { body: string | Uint8Array<
   return { body: new Uint8Array(zipped), gzipped: true };
 }
 
+/**
+ * The tool call that a request is made for. When the call was stopped (it took too long), the
+ * requests that it would still make are not sent: one that is under way is left to finish, because
+ * another call can be waiting for the same answer.
+ */
+export const toolCall = new AsyncLocalStorage<{ stopped: boolean }>();
+const stopIfNotWanted = (url: string) => {
+  if (toolCall.getStore()?.stopped) throw new UpstreamError(`Not sent to ${new URL(url).host}: the call that asked for it was stopped`, 499, url);
+};
+
 const upstream = new Semaphore(config.maxConcurrentUpstream, config.maxQueueMs);
 const busy = (url: string) => () => new UpstreamError(`This server has too many requests to the Globalise services waiting (more than ${Math.round(config.maxQueueMs / 1000)} s); the request to ${new URL(url).host} was not sent`, 503, url);
 
 /** Runs any other upstream call (e.g. image downloads) under the same concurrency cap. */
-export const withUpstreamSlot = <T>(url: string, task: () => Promise<T>): Promise<T> => upstream.run(task, busy(url));
-// What is kept is counted by the characters of the answers: a few large records don't fill the memory.
+export const withUpstreamSlot = async <T>(url: string, task: () => Promise<T>): Promise<T> => {
+  stopIfNotWanted(url);
+  return upstream.run(() => {
+    stopIfNotWanted(url);
+    return task();
+  }, busy(url));
+};
+// What is kept is counted by the characters of the answers and of their requests (a request can
+// be a megabyte): a few large records don't fill the memory. The parsed answers take some two to
+// four times their characters in memory.
 const cache = new LruCache<{ answer: unknown; chars: number }>(config.cacheEntries, config.cacheTtlMs, config.cacheChars);
 
 interface FetchJsonOptions {
@@ -66,12 +85,17 @@ export async function fetchJson<T>(url: string, options: FetchJsonOptions & Fetc
   const key = `${method} ${url} ${options.body ?? ''}`;
   let keep = !options.noCache;
   const load = async () => {
-    const read = await upstream.run(() => doFetch<T>(url, method, options), busy(url));
+    stopIfNotWanted(url);
+    const read = await upstream.run(() => {
+      // Again after the wait for a slot: the call can have been stopped in the meantime.
+      stopIfNotWanted(url);
+      return doFetch<T>(url, method, options);
+    }, busy(url));
     if (options.check?.(read.answer) === false) keep = false;
     return read;
   };
   if (options.noCache) return (await load()).answer;
-  const { answer } = await cache.getOrCompute(key, load, (read) => read.chars);
+  const { answer } = await cache.getOrCompute(key, load, (read) => read.chars + key.length);
   if (!keep) cache.delete(key);
   return answer as T;
 }

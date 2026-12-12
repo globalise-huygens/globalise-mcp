@@ -82,6 +82,21 @@ export const conceptClause = (field: string, conceptId: string) => ({ match_phra
 export const placeClause = (placeId: string, field = 'place') => ({ match_phrase: { [field]: `place:${localId(placeId)}` } });
 
 /**
+ * Records linked to a place, to a record that overlaps it (another sense of the same place: the
+ * island, the Company's territory and the kingdom of one name are records of their own, and a
+ * person is linked to one of them), or to a place within any of those.
+ */
+export const placeOrOverlapsClause = (place: { id: string; overlaps: string[] }) => {
+  const clauses = [place.id, ...place.overlaps].map((id) => placeClause(id));
+  return clauses.length === 1 ? clauses[0] : { bool: { should: clauses, minimum_should_match: 1 } };
+};
+
+/** A period the wrong way round is a mistake, not a search. */
+export function checkYears(yearFrom?: number, yearTo?: number): void {
+  if (yearFrom !== undefined && yearTo !== undefined && yearFrom > yearTo) throw new Error(`year_from (${yearFrom}) is after year_to (${yearTo}).`);
+}
+
+/**
  * Records whose dates touch a period: a begin or end date inside it, or a begin before it and an
  * end after it. Many records have only one of the two (a person with a birth date but no death).
  */

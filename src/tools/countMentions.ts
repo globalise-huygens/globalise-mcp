@@ -5,14 +5,16 @@ import { DATE_BEGIN } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { viewerUrlForDocument } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
-import { countEstimate, countExact, topEntries, type CorpusCount } from '../globalise/mentions.ts';
+import { overlapsYears } from '../globalise/compile.ts';
+import { ENTITY_CLASSES, EVENT_CATEGORIES, EVENT_TYPES, type EntityClass } from '../globalise/documentFields.ts';
+import { countEstimate, countExact, topEntries, UNTOLD, type CorpusCount } from '../globalise/mentions.ts';
 import { indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
 type Args = DocumentFilterArgs & { max_exact_documents?: number; sample_size?: number; top_documents?: number };
 
 const WHAT_COUNTS =
-  'A mention is one occurrence in the transcription of what the search asks for: a word, a phrase, a tagged name, a mention linked to a record or concept, an event. The index marks every word that matched, one by one, and has no mark for where a name starts and ends. Marked words next to each other are counted as one mention when they are one thing: words linked to the same record or concept (a name of four words is one, also over a line break), words tagged as the same class on one line (so two names right after each other on a line are one mention, and a list with a name per line is a mention per line), and the different words of a phrase. The same plain word twice is two mentions. For words near each other, ( … )~N, only the words of a match are marked. A document is read to its first 10,000 marked passages: a total with capped_documents is a lower bound. Counts come from the search highlighter.';
+  'A mention is one occurrence in the transcription of what the search asks for: a word, a phrase, a tagged name, a mention linked to a record or concept, an event. The index marks every word that matched, one by one, and has no mark for where a name starts and ends. Marked words next to each other are counted as one mention when they are one thing: words linked to the same record or concept (a name of four words is one, also over a line break), words tagged as the same class on one line (so two names right after each other on a line are one mention, and a list with a name per line is a mention per line), and the different words of a phrase. The same plain word twice is two mentions. For words near each other, ( … )~N, only the words of a match are marked. A region (the parameter) says which documents are meant: its places are not counted, unless the search has nothing else to count. A document is read to its first 10,000 marked passages: a total with capped_documents is a lower bound. Counts come from the search highlighter.';
 
 const TERMS_LISTED = 20;
 const SPELLINGS_LISTED = 40;
@@ -48,8 +50,8 @@ export function registerCountMentions(server: McpServer) {
       const result: CorpusCount = documents === 0
         ? { mode: 'exact', documents: 0, mentions: 0, documentsCounted: 0, capped: 0, tally: { total: 0, byTerm: new Map(), bySurface: new Map() }, perDocument: [] }
         : documents <= maxExact
-          ? await countExact(built.query, documents)
-          : await countEstimate(built.query, documents, Math.min(args.sample_size ?? 300, documents));
+          ? await countExact(built.query, documents, built.markQuery)
+          : await countEstimate(built.query, documents, Math.min(args.sample_size ?? 300, documents), built.markQuery);
 
       const counts = result.perDocument.map((d) => d.mentions).sort((a, b) => a - b);
       const exact = result.mode === 'exact';
@@ -64,7 +66,7 @@ export function registerCountMentions(server: McpServer) {
               interval_95: result.interval,
               sample_documents: result.documentsCounted,
               sample_mentions: result.tally.total,
-              note: `Estimated from a random sample of ${result.documentsCounted} of ${documents} documents. Raise max_exact_documents (up to 2000) or narrow the search for an exact count.`,
+              note: `Estimated from a random sample of ${result.documentsCounted} of ${documents} documents. ${maxExact < 2000 ? 'Raise max_exact_documents (up to 2000) or narrow' : 'Narrow'} the search for a count in every document.`,
             },
         per_document: counts.length
           ? { mean: round(result.tally.total / counts.length), median: counts[Math.floor(counts.length / 2)], max: counts.at(-1), ...(exact ? {} : { based_on: 'sample' }) }
@@ -80,7 +82,7 @@ export function registerCountMentions(server: McpServer) {
               ].join('; '),
             }
           : {}),
-        ...(exact && documents ? { by_decade: await byDecade(result) } : {}),
+        ...(exact && documents ? { by_decade: await byDecade(result, built.years) } : {}),
         top_documents: [...result.perDocument]
           .sort((a, b) => b.mentions - a.mentions)
           .slice(0, args.top_documents ?? 10)
@@ -119,14 +121,23 @@ async function labelled(terms: Array<{ key: string; count: number }>) {
       for (const [id, label] of await labelsFor(INDEX_OF_TOKEN[kind], ids).catch(() => new Map<string, string | null>())) labels.set(`${kind}:${id}`, label);
     }),
   );
-  return terms.map(({ key, count }) => ({ term: key, ...(labels.get(key) ? { label: labels.get(key) } : {}), mentions: count }));
+  // A token of a class or an event by what it is; the group of a word that the index gave without its tags.
+  const said = (key: string): string | undefined => {
+    const [kind, value] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+    if (key === UNTOLD) return 'the index marks these words without their tags (a word with a sign behind it), so it is not known which concept or record of the search each is';
+    if (kind === 'nerClass') return `tagged as ${ENTITY_CLASSES[value as EntityClass] ?? value}, and found by its words: not linked to a record or concept of the search`;
+    if (kind === 'events') return `the event ${EVENT_TYPES.find((event) => event.type === value)?.label ?? value}`;
+    if (kind === 'eventClass') return `an event of the category ${Object.values(EVENT_CATEGORIES).find((category) => `thesaurus:${category.concept}` === value)?.label ?? value}`;
+    return undefined;
+  };
+  return terms.map(({ key, count }) => ({ term: key, ...((labels.get(key) ?? said(key)) ? { label: labels.get(key) ?? said(key) } : {}), mentions: count }));
 }
 
-/** Mentions per decade, next to the corpus size of that decade (documents), to normalise. */
-async function byDecade(result: CorpusCount) {
+/** Mentions per decade, next to the corpus size of that decade (documents, in the years of the search), to normalise. */
+async function byDecade(result: CorpusCount, years: { from: number; to: number } | null) {
   const corpus = await esSearch('documents', {
     size: 0,
-    query: { match_all: {} },
+    query: years ? overlapsYears(years.from, years.to)! : { match_all: {} },
     aggs: { years: { date_histogram: { field: DATE_BEGIN, calendar_interval: 'year', min_doc_count: 1 } } },
   });
   const corpusByDecade = new Map<number, number>();

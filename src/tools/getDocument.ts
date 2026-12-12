@@ -105,6 +105,10 @@ export function registerGetDocument(server: McpServer) {
                 content: text,
               },
         translation: translationPart(translations, scanIds, args.translation ?? 'none', args.translation_from_scan ?? 1, maxChars),
+        // What is the same for every page of a long text is given with the first one.
+        ...(offset > 0 || (args.translation_from_scan ?? 1) > 1
+          ? { not_repeated: 'tagged_entities and scans are given with the first page (offset 0, translation_from_scan 1): they are the same for every page of the document.' }
+          : {
         tagged_entities: {
           totals: {
             places: entities.totals.place, persons: entities.totals.person, ships: entities.totals.ship, organisations: entities.totals.group, polities: entities.totals.polity,
@@ -127,6 +131,7 @@ export function registerGetDocument(server: McpServer) {
           items: scanIds.slice(0, 50).map((id) => ({ scan_id: id, viewer_url: viewerUrlForScan(id) })),
           ...(scanIds.length > 50 ? { note: `${scanIds.length - 50} more scans follow the same numbering.` } : {}),
         },
+            }),
         provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`, uriFor('document', parsed.id)], [CAVEATS.translation, CAVEATS.htr, CAVEATS.annotations, CAVEATS.documents, CAVEATS.verify], [hit._index]),
       });
     }),
@@ -194,6 +199,7 @@ async function locate(documentId: string, scanIds: string[], quote: string, text
       found: true,
       matched_words: inText.matchedWords,
       quote_words: inText.quoteWords,
+      ...(inText.matchedWords < inText.quoteWords ? { partly: `${inText.matchedWords} of the ${inText.quoteWords} words of the quote are in this passage: read text to see whether it is the passage that is meant.` } : {}),
       text: matched,
       character_offset: inText.start,
       ...(word ? { viewer_url: viewerUrlForDocument(documentId, { q: `"${word}"`, snippet }) } : {}),

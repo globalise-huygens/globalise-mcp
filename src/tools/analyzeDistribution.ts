@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
+import { overlapsYears } from '../globalise/compile.ts';
 import { esSearch } from '../globalise/es.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
 import { countParts, DATE_BEGIN, languageName } from '../globalise/documentFields.ts';
@@ -62,10 +63,13 @@ export function registerAnalyzeDistribution(server: McpServer) {
       const built = await buildFromArgs(args);
       const aggs = aggsFor(dimensions, top, args.archive_depth ?? 4);
 
-      // The corpus baseline uses the same aggregations without the query (cached across calls).
+      // The corpus to compare with: the same aggregations without the search, in the years of the
+      // search. Without those years a decade at the edge of a year filter would be compared with all
+      // of its documents, and a settlement with those of every period.
+      const baseline = built.years ? overlapsYears(built.years.from, built.years.to)! : { match_all: {} };
       const [result, corpus] = await Promise.all([
         esSearch('documents', { size: 0, track_total_hits: true, query: built.query, aggs }),
-        esSearch('documents', { size: 0, track_total_hits: true, query: { match_all: {} }, aggs: { ...aggs, ...termsForAllKeys(aggs) } }),
+        esSearch('documents', { size: 0, track_total_hits: true, query: baseline, aggs: { ...aggs, ...termsForAllKeys(aggs) } }),
       ]);
       const r = result.aggregations ?? {};
       const c = corpus.aggregations ?? {};
@@ -96,7 +100,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         if (dimensions.includes('year')) out.year = series((y) => y, String).filter((b) => b.count > 0);
       }
 
-      if (dimensions.includes('place')) out.place = await placeDistribution(built.query, args, top);
+      if (dimensions.includes('place')) out.place = await placeDistribution(built.query, baseline, args, top);
 
       if (dimensions.includes('settlement')) {
         const parts = (buckets: any[]) => {
@@ -157,6 +161,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
       return json({
         matching_documents: matched,
         corpus_documents: corpusTotal,
+        ...(built.years ? { corpus_is: `the documents of ${built.years.from === built.years.to ? built.years.from : `${built.years.from}–${built.years.to}`}: the years of this search` } : {}),
         share_of_corpus: `${rate(matched, corpusTotal)} per 1000`,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
@@ -167,7 +172,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         distributions: out,
         ...(notes.length ? { notes } : {}),
         how_to_read:
-          'count = matching documents in the bucket; corpus_count = all documents in that bucket (for place: all documents mentioning that place); per_1000_corpus_documents normalises for coverage. Small corpus_counts make rates unstable. Documents are counted by their start date.',
+          `count = matching documents in the bucket; corpus_count = all documents of the corpus in that bucket (for place: all documents mentioning that place)${built.years ? ', within the years of this search' : ''}; per_1000_corpus_documents normalises for coverage. Small corpus_counts make rates unstable. Documents are counted by their start date. A year: inside brackets or under OR in the query is not taken for the years of the search: use year_from and year_to.`,
         provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`], [...built.caveats, CAVEATS.coverage], [await indexVersion('documents')]),
       });
     }),
@@ -192,11 +197,13 @@ function termsForAllKeys(aggs: Record<string, any>): Record<string, unknown> {
  * candidates are the linked places of the region, or every linked place when there is no region.
  * The baseline is the number of documents mentioning the place in the whole corpus.
  */
-async function placeDistribution(query: Record<string, unknown>, args: Args, top: number) {
+async function placeDistribution(query: Record<string, unknown>, baseline: Record<string, unknown>, args: Args, top: number) {
   const graph = await placeGraph();
   const candidates: PlaceNode[] = hasRegion(args.region) ? regionOf(graph, args.region).linked : [...graph.nodes.values()].filter((n) => n.documents > 0);
   const counts = await placeCountsInResult(query, candidates);
   const topEntries = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, top);
+  // The documents that mention each of these places in the corpus to compare with: all of it, or its years.
+  const inCorpus = 'match_all' in baseline ? null : await placeCountsInResult(baseline, topEntries.map(([id]) => graph.nodes.get(id)!));
   return topEntries
     .map(([id, count]) => {
       const node = graph.nodes.get(id)!;
@@ -206,8 +213,8 @@ async function placeDistribution(query: Record<string, unknown>, args: Args, top
         ...(node.point ? { lat: node.point.lat, lon: node.point.lon } : {}),
         part_of: node.parents.map((p) => graph.nodes.get(p)?.label ?? p),
         count,
-        corpus_count: node.documents,
-        per_1000_corpus_documents: rate(count, node.documents),
+        corpus_count: inCorpus ? (inCorpus.get(id) ?? 0) : node.documents,
+        per_1000_corpus_documents: rate(count, inCorpus ? (inCorpus.get(id) ?? 0) : node.documents),
       };
     });
 }

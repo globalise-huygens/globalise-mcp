@@ -9,7 +9,7 @@ import { resembles, withNames } from '../src/globalise/lookup.ts';
 import { definitionFields, readDefinitions } from '../src/globalise/concepts.ts';
 import { expandableWords, withVariants } from '../src/globalise/variants.ts';
 import { categoryToken, countParts, EVENT_TYPES, FIELDS, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
-import { encodeBody } from '../src/util/http.ts';
+import { encodeBody, fetchJson, toolCall, withUpstreamSlot } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
 import { locateInText, locateQuote } from '../src/globalise/scan.ts';
@@ -157,6 +157,16 @@ describe('annotated text: a token per word', () => {
     // The polities with a name: each by its own record.
     const polity = (word: string, id: string) => `[${word}](_hit_term=polity%3APolity_6+polity%3APolity_104&ner%3AGroup&polity%3A${id})`;
     expect(Object.fromEntries(tallyFragments([`${polity('Mataram', 'Polity_6')} ${polity('Mataram', 'Polity_104')}`]).byTerm)).toEqual({ 'polity:Polity_6': 1, 'polity:Polity_104': 1 });
+  });
+
+  it('counts a name of a record that is searched by its names as well as one mention', () => {
+    // The index gives the whole search as the term of every word: the link and the names.
+    const group = 'nerClass%3Aper_name+hendrick+person%3APerson_1+swaardecroon+nerClass%3Aper_name+zwaardecroon';
+    const linked = (word: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aper_name&person%3APerson_1)`;
+    const named = (word: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aper_name)`;
+    const tally = tallyFragments([`${linked('Hendrick')} ${linked('Swaardecroon')} en ${named('hendrik')} ${named('zwaardecroon')}, ${linked('Swaardecroon')}`]);
+    expect(tally.total).toBe(3);
+    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'person:Person_1': 2, 'nerClass:per_name': 1 });
   });
 
   it('gives a viewer query with the whole name, not its single words', () => {
@@ -356,13 +366,16 @@ describe('query language', () => {
     expect(JSON.stringify(compile(tree(written)))).toContain('"query":"person:Person_1","analyzer":"keyword"');
     expect(withNames(tree('@{place|place%3AGLOB_1|x}')!, person)).toEqual(tree('@{place|place%3AGLOB_1|x}'));
     // A spelling that the text links to a record is searched by name only when it looks like a name of the record.
-    const java = ['Java', 'Groot Java'];
-    expect(['java', 'Iava', 'groot iava'].every((spelling) => resembles(spelling, java))).toBe(true);
-    expect(['jappan', 'iafna', 'javaanse', 'gane', 'iaar biba'].some((spelling) => resembles(spelling, java))).toBe(false);
-    expect(resembles('Zwaerdecroon', ['Hendrick Swaardecroon'])).toBe(true);
-    expect(resembles('henric zwaardekroon', ['Hendrick Swaardecroon'])).toBe(true);
-    expect(resembles('Jan Coen', ['Hendrick Swaardecroon'])).toBe(false);
-    expect(['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie'].every((spelling) => resembles(spelling, ['Verenigde Oostindische Compagnie', 'VOC']))).toBe(true);
+    const searched = (names: string[], spellings: string[]) => spellings.filter((spelling) => resembles(spelling, names));
+    expect(searched(['Java'], ['java', 'iava', 'Iava', 'japa', 'jappan', 'iafna', 'javaan', 'javaanse', 'javas', 'gane', 'iaar biba', 'groot java'])).toEqual(['java', 'iava', 'Iava', 'javas']);
+    expect(searched(['Jakarta', 'Batavia', 'Battavia'], ['batavia', 'bataviase', 'bataviasche', 'ratavia', 'iaccatra'])).toEqual(['batavia', 'ratavia']);
+    const swaardecroon = ['Hendrick Swaardecroon', 'Hendricus Zwaardecroon'];
+    expect(searched(swaardecroon, ['Zwaerdecroon', 'henric zwaardekroon', 'h: zwaardecroon', 'swaarde croon', 'hendrik', 'Jan Coen'])).toEqual(['Zwaerdecroon', 'henric zwaardekroon', 'h: zwaardecroon', 'swaarde croon']);
+    // A first name and a patronymic are not the man: his last name tells him apart.
+    expect(searched(['Jan Jansz Lemmet'], ['ian iansz:', 'jan jansz lemmet', 'lemmet', 'ian lemmet'])).toEqual(['jan jansz lemmet', 'lemmet', 'ian lemmet']);
+    expect(searched(['Verenigde Oostindische Compagnie', 'VOC'], ['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie', 'oostindische'])).toEqual(['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie']);
+    expect(searched(['Heren Zeventien', 'Heren XVII'], ['heeren zeeventhienen', 'heeren seventien', 'heeren'])).toEqual(['heeren zeeventhienen', 'heeren seventien']);
+    expect(searched(['Joan Maetsuycker'], ['johan maetsuijcker', 'ioan maetsuijker'])).toEqual(['johan maetsuijcker', 'ioan maetsuijker']);
   });
 
   it('gives the plain words their spelling variants, and nothing else', () => {
@@ -568,10 +581,17 @@ describe('locateQuote', () => {
     expect(locateQuote(words, 'van alle zoodanige dranken')?.matchedWords).toBe(3);
   });
 
-  it('returns null when the passage is absent, or when one word of two is found', () => {
+  it('returns null when the passage is absent, or when a part of a short quote is found', () => {
     expect(locateQuote(words, 'peper en nagelen')).toBeNull();
     expect(locateQuote(words, 'alle peper')).toBeNull();
     expect(locateQuote(words, 'alle soodanige')?.matchedWords).toBe(2);
+    expect(locateQuote(words, 'alle soodanige peper')).toBeNull();
+  });
+
+  it('reads a word that is broken off at the end of a line as one word', () => {
+    const line = (texts: string[]) => texts.map((text, i) => ({ text, box: [100 + i * 100, 200, 90, 40] as [number, number, number, number], order: i }));
+    const found = locateQuote(line(['Zwaarde', 'Croon', 'Com¬', '„mandeur', 'over', "'T", 'koninkrijck']), "Zwaarde Croon Commandeur over 'T koninkrijck");
+    expect(found).toMatchObject({ matchedWords: 6, quoteWords: 6, matchedText: "Zwaarde Croon Com¬ „mandeur over 'T koninkrijck" });
   });
 });
 
@@ -633,6 +653,13 @@ describe('a public server without a login', () => {
     expect((await post(JSON.stringify({ ...call, id: 1 }), { 'x-forwarded-for': '8.8.8.8' })).status).toBe(200);
   });
 
+  it('answers within its time, and sends no more requests for a call that was stopped', async () => {
+    const stopped = { stopped: true };
+    await expect(toolCall.run(stopped, () => fetchJson('https://search.globalise.nl/never-asked'))).rejects.toThrow(/the call that asked for it was stopped/);
+    await expect(toolCall.run(stopped, () => withUpstreamSlot('https://service.archief.nl/x', async () => 'sent'))).rejects.toThrow(/was stopped/);
+    expect(await toolCall.run({ stopped: false }, () => withUpstreamSlot('https://service.archief.nl/x', async () => 'sent'))).toBe('sent');
+  });
+
   it('takes an id of letters, digits and _ . + - only: nothing else becomes part of an address', () => {
     for (const id of ['place:../../x', 'place:GLOB_1/../x', 'person:Person_1;x=1', 'inventory:1968/../x', 'NL-HaNA_1.04.02_../x_0001', 'place:a b', 'ship:%2e%2e', 'thesaurus:x\\y']) expect(parseId(id), id).toBeNull();
     expect(scanRef('NL-HaNA_1.04.02_../../x_0001')).toBeNull();
@@ -686,7 +713,7 @@ describe('viewer highlighting', () => {
     const snippet = viewerSnippet(fragment)!;
     expect(snippet).toContain('Amsterdam');
     expect(snippet).not.toMatch(/[[\]()]/);
-    expect(snippet.length).toBeLessThan(100);
+    expect(snippet.length).toBeLessThan(260);
     expect(viewerSnippet('geen [treffer](type%3APlace) hier')).toBeNull();
   });
 

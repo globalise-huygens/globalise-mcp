@@ -23,9 +23,10 @@ export function labelOf(node: Json | undefined): string | null {
   if (!isObj(node)) return typeof node === 'string' ? node : null;
   const label = node._label;
   if (typeof label === 'string' && label) return label;
+  // A concept that is named has every label of it: the first, and how many more.
   if (Array.isArray(label)) {
     const strings = label.filter((l): l is string => typeof l === 'string' && !!l);
-    if (strings.length) return strings.join(' | ');
+    if (strings.length) return strings.length > 3 ? `${strings.slice(0, 3).join(' | ')} | … ${strings.length - 3} more labels` : strings.join(' | ');
   }
   const pref = literal(node.prefLabel);
   if (pref.length) return pref.join(' | ');

@@ -92,7 +92,7 @@ export function anyToken(tokens: readonly string[]): Query {
 }
 
 /** What has dates that overlap the years. */
-function overlapsYears(from?: number, to?: number): Query | null {
+export function overlapsYears(from?: number, to?: number): Query | null {
   if (from === undefined && to === undefined) return null;
   const year = (value: number) => String(value).padStart(4, '0');
   return {

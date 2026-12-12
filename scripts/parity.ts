@@ -15,12 +15,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { config } from '../src/config.ts';
-import { compile, type Query, type Resolved } from '../src/globalise/compile.ts';
+import { compile, lookupKey, type Query, type Resolved } from '../src/globalise/compile.ts';
 import { esSearch } from '../src/globalise/es.ts';
-import { resolveQuery } from '../src/globalise/lookup.ts';
+import { resolveQuery, withNames, type RecordNames } from '../src/globalise/lookup.ts';
 import { portalSearch } from '../src/globalise/portalSearch.ts';
-import { parse, toQuery, type Node } from '../src/globalise/query.ts';
+import { leaves, parse, toQuery, type Node } from '../src/globalise/query.ts';
 import { withVariants } from '../src/globalise/variants.ts';
+import { treeOfArgs, type DocumentFilterArgs } from '../src/tools/documentFilters.ts';
 
 const dir = process.env.PARITY_PORTAL_DIR!;
 
@@ -171,6 +172,30 @@ describe('compiled as the portal compiles the search link', () => {
 
   it.each(queries)('%s', async (query) => {
     const mine = await read(query);
+    expect(plain(mine.compiled)).toEqual(portalCompiled(mine));
+  });
+
+  // The parameters of a search are fields of its query: the link has them, and compiles to the same.
+  it.each<[string, DocumentFilterArgs]>([
+    ['entities', { entities: ['GLOB2_894', 'Person_26454', 'ORG_1', 'Polity_96', 'a9c41960-a8b5-4e96-95bb-68f8f22e35ef'] }],
+    ['settlement, language, inventory', { query: 'peper OR nagelen', settlement: 'Batavia, Surat', language: 'French', inventory: '1968' }],
+    ['document_type and years', { query: '(paard zadel)~5', document_type: 'letter', year_from: 1700, year_to: 1710 }],
+  ])('the parameters: %s', async (_name, args) => {
+    const { tree, resolved } = await resolveQuery(treeOfArgs(args).tree);
+    const mine = { link: portalSearch({ tree }).query, tree, resolved, compiled: compile(tree, resolved) };
+    expect(plain(mine.compiled)).toEqual(portalCompiled(mine));
+  });
+
+  // A record with its names (match_records: links_and_names) is a query that the portal reads as well.
+  it.each(['person:Person_26454', '(person:Person_26454 event:Arriving)~10', 'place:(GLOB2_894 OR bantam)', 'polity:Polity_96 year:1700'])('%s, with the names of the record', async (query) => {
+    const { tree, resolved } = await resolveQuery(parse(query).tree);
+    const names = new Map<string, RecordNames>();
+    for (const { node } of leaves(tree)) {
+      if (node.type === 'entity') names.set(lookupKey(node.field, node), { field: node.field, id: node.id, label: node.label, recorded: ['Jan Coen', 'Mataram'], linkedSpellings: ['ian coen', "d'E. Comp:"], otherLinkedSpellings: [] });
+    }
+    const named = withNames(tree!, names);
+    const mine = { link: portalSearch({ tree: named }).query, tree: named, resolved, compiled: compile(named, resolved) };
+    expect(mine.link).toContain('Jan Coen');
     expect(plain(mine.compiled)).toEqual(portalCompiled(mine));
   });
 

@@ -289,7 +289,8 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   d:o = dito, ult:mo = ultimo, p:r = per, ƒ = guilders).
 - Absence of a search hit is weak evidence: try spelling variants, wildcards (*) and fuzzy (~)
   before concluding something is not in the corpus.
-- Always verify quotations and numbers on the scan (get_scan with include_image / quote).
+- Always verify quotations and numbers on the scan (get_scan with quote=… and image="quote" for a
+  crop of the passage, or image="page").
 
 ## Documents
 - The volumes were not originally divided into documents in a machine-readable way. Globalise
@@ -371,6 +372,11 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   other count as one; a name per line counts per line); the words of a phrase are one; the same
   plain word twice is two. A document is read to its first 10,000 marked passages: a total with
   capped_documents is a lower bound.
+- A region (the parameter) says which documents are meant: its places are not counted as mentions
+  of the search, unless the search has nothing else to count.
+- analyze_distribution and the decades of count_mentions compare with the corpus in the years of
+  the search (year_from, year_to, or a year: at the top of the query): corpus_count is the
+  documents of those years.
 - A document of 300 scans or more is listed by search_documents without its mentions and places
   (not_counted): marking them takes the search server too long. Its text is searched as any other.
 - The search server stops a search after ${Math.round(config.searchTimeoutMs / 1000)} seconds, and a tool call after ${Math.round(config.toolTimeoutMs / 1000)}: the
@@ -629,8 +635,8 @@ const WORKFLOW = `# Research workflow
    When the user asks where something happened or wants a map or globe, use map_documents with
    the same filters (it opens an interactive map where the client supports it; otherwise draw one
    from the returned coordinates and say what the points mean).
-5. Verify every quotation, name and number you report on the scan: get_scan with quote=... returns
-   a crop of the passage; give the user the viewer link.
+5. Verify every quotation, name and number you report on the scan: get_scan with quote=… and
+   image="quote" returns a crop of the passage; give the user the viewer link.
 6. Report with citations: document id, scan id, date, viewer link, the index version. Keep what
    the sources say apart from your interpretation, and say how certain each finding is (see "Be open
    about what is uncertain" below).

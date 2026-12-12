@@ -124,8 +124,8 @@ function alignWords(words: string[], quote: string): { start: number; end: numbe
     }
     if (score > best.score) best = { start, end: i - 1, score };
   }
-  // A quote of one or two words is found as a whole; of a longer one six words in ten (HTR noise).
-  const needed = target.length <= 2 ? target.length : Math.ceil(target.length * 0.6);
+  // A quote of up to three words is found as a whole; of a longer one seven words in ten (HTR noise).
+  const needed = target.length <= 3 ? target.length : Math.ceil(target.length * 0.7);
   if (best.start < 0 || best.score < needed) return null;
   return { ...best, quoteWords: target.length };
 }
@@ -139,9 +139,15 @@ export function locateQuote(
   quote: string,
   padding = 60,
 ): { region: string; matchedWords: number; quoteWords: number; matchedText: string; htr?: { start: number; end: number } } | null {
-  const best = alignWords(words.map((w) => normaliseWord(w.text)), quote);
+  // A word that is broken off at the end of a line ("Com¬" / "„mandeur") is one word of a quote.
+  const units: Word[][] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const brokenOff = /[¬=-]$/.test(words[i].text.trim()) && words[i + 1] !== undefined;
+    units.push(brokenOff ? [words[i], words[(i += 1)]] : [words[i]]);
+  }
+  const best = alignWords(units.map((unit) => normaliseWord(unit.map((w) => w.text).join(''))), quote);
   if (!best) return null;
-  const span = words.slice(best.start, best.end + 1);
+  const span = units.slice(best.start, best.end + 1).flat();
   const x0 = Math.min(...span.map((w) => w.box[0])) - padding;
   const y0 = Math.min(...span.map((w) => w.box[1])) - padding;
   const x1 = Math.max(...span.map((w) => w.box[0] + w.box[2])) + padding;

@@ -61,10 +61,10 @@ export function createMcpFetchHandler(options: McpHandlerOptions = {}) {
 
     // The body is read here, to a limit, so that the calls in it can be counted.
     if (Number(request.headers.get('content-length') ?? 0) > MAX_BODY_BYTES) return error(413, -32000, `Request too large: ${MAX_BODY_BYTES} bytes at most`);
+    const text = await readBody(request, MAX_BODY_BYTES);
+    if (text === null) return error(413, -32000, `Request too large: ${MAX_BODY_BYTES} bytes at most`);
     let body: unknown;
     try {
-      const text = await request.text();
-      if (Buffer.byteLength(text) > MAX_BODY_BYTES) return error(413, -32000, `Request too large: ${MAX_BODY_BYTES} bytes at most`);
       body = JSON.parse(text);
     } catch {
       return error(400, -32700, 'Parse error: Invalid JSON');
@@ -93,6 +93,25 @@ export function createMcpFetchHandler(options: McpHandlerOptions = {}) {
       void server.close();
     }
   };
+}
+
+/** The body of a request as text; null when it is larger than the limit. It is not read beyond the limit. */
+async function readBody(request: Request, maxBytes: number): Promise<string | null> {
+  if (!request.body) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function withCors(response: Response): Response {

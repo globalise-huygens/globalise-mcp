@@ -41,18 +41,29 @@ const LINK_TOKEN = /^(?:place|person|ship|group|polity|thesaurus):/;
 const CLASS_TOKEN = /^(?:nerClass|ner|events|eventClass):/;
 const ON_ONE_LINE = /^[ \t]*$/;
 
+/** What stands for a word of a group of which the index did not say which one it is. */
+export const UNTOLD = 'a word of the group that was searched';
+
 /**
  * What a marked word matched. For a search for any of a group (the concepts below a concept, the
- * polities with a name, the places of a region) the index gives the whole group as the term that
- * matched: then it is the token of the group that the word itself has, so that a mention is
- * counted under the concept or record that it is linked to.
+ * polities with a name, the places of a region, a record with its names) the index gives the whole
+ * group as the term that matched, for every word. Then it is what the word itself has: the token
+ * of the group that it is linked to, so that a mention is counted under its concept or record;
+ * else the class that it is tagged as (a name of the record that is not linked); else, for a word
+ * that the index gives without its tags (it does for a word with a sign behind it), the group.
  */
 function termOf(span: Span): string {
   const term = span.hitTerm ?? '';
   const group = term.replace(/^\(|\)$/g, '').split(' ');
-  if (group.length < 2 || !group.every((token) => LINK_TOKEN.test(token) || CLASS_TOKEN.test(token))) return term;
-  const own = new Set(Object.entries(span.tokens).flatMap(([key, values]) => values.map((value) => `${key}:${value}`)));
-  return group.find((token) => own.has(token)) ?? `one of ${group.length} (${group.slice(0, 2).join(', ')}, …)`;
+  const isToken = (token: string) => LINK_TOKEN.test(token) || CLASS_TOKEN.test(token);
+  if (group.length < 2 || !(term.startsWith('(') || group.some(isToken))) return term;
+  const own = Object.entries(span.tokens).flatMap(([key, values]) => values.map((value) => `${key}:${value}`));
+  // The link first: the group of a record with its names has the class of those names too.
+  const linked = group.find((token) => LINK_TOKEN.test(token) && own.includes(token));
+  if (linked) return linked;
+  // Tagged, but not linked to what was searched: found by a name, inside a mention of its class.
+  const tagged = own.find((token) => token.startsWith('nerClass:'));
+  return tagged ?? (group.every(isToken) ? UNTOLD : term);
 }
 
 /**
@@ -123,14 +134,14 @@ export const topEntries = (map: Map<string, number>, n: number) =>
   [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([key, count]) => ({ key, count }));
 
 /** Mention tallies for specific documents (by persistent URI) under a query. */
-export async function mentionsForDocuments(query: EsQuery, uris: string[], options?: EsOptions): Promise<Map<string, MentionTally>> {
+export async function mentionsForDocuments(query: EsQuery, uris: string[], options: EsOptions & { mark?: EsQuery } = {}): Promise<Map<string, MentionTally>> {
   const out = new Map<string, MentionTally>();
   if (!uris.length) return out;
   const data = await esSearch<{ id: string }>('documents', {
     size: uris.length,
     _source: ['id'],
     query: { bool: { must: [query], filter: [{ terms: { id: uris } }] } },
-    highlight: mentionHighlight(query),
+    highlight: mentionHighlight(options.mark ?? query),
   }, options);
   for (const hit of data.hits.hits) out.set(hit._source.id, tallyFragments(hit.highlight?.annotatedText ?? []));
   return out;
@@ -161,8 +172,8 @@ export interface CorpusCount {
 
 const SOURCE = ['id', 'identifier', 'title', DATE_BEGIN, 'settlement'];
 
-/** Counts every matching document, in batches (search_after on the id keyword). */
-export async function countExact(query: EsQuery, documents: number, batch = 100): Promise<CorpusCount> {
+/** Counts every matching document, in batches (search_after on the id keyword). `mark`: what is counted, when that is not all of the query. */
+export async function countExact(query: EsQuery, documents: number, mark: EsQuery = query, batch = 100): Promise<CorpusCount> {
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];
   let capped = 0;
@@ -174,7 +185,7 @@ export async function countExact(query: EsQuery, documents: number, batch = 100)
       query,
       sort: [{ id: 'asc' }],
       ...(after ? { search_after: after } : {}),
-      highlight: mentionHighlight(query),
+      highlight: mentionHighlight(mark),
     });
     const hits = data.hits.hits as Array<(typeof data.hits.hits)[number] & { sort?: unknown[] }>;
     for (const hit of hits) {
@@ -196,12 +207,12 @@ export async function countExact(query: EsQuery, documents: number, batch = 100)
  * corrected). Mention counts are skewed (a few long registers mention a term hundreds of times),
  * so the interval is approximate.
  */
-export async function countEstimate(query: EsQuery, documents: number, sampleSize: number, seed = 20_250_101): Promise<CorpusCount> {
+export async function countEstimate(query: EsQuery, documents: number, sampleSize: number, mark: EsQuery = query, seed = 20_250_101): Promise<CorpusCount> {
   const data = await esSearch<Record<string, string>>('documents', {
     size: sampleSize,
     _source: SOURCE,
     query: { function_score: { query, random_score: { seed, field: '_seq_no' }, boost_mode: 'replace' } },
-    highlight: mentionHighlight(query),
+    highlight: mentionHighlight(mark),
   });
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];

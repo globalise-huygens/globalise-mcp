@@ -75,7 +75,8 @@ const MENTION_ESTIMATES: Record<string, { query: EsQuery; description: string }>
   linked_ships: { query: linkedTo('ship'), description: 'mentions linked to a ship record' },
   occupations: { query: tagged('prf'), description: 'mentions tagged as an occupation, rank or title' },
   linked_concepts: { query: linkedTo('thesaurus'), description: 'mentions linked to a thesaurus concept' },
-  events: { query: { prefix: { [TEXT]: 'events:' } }, description: 'mentions tagged as an event' },
+  // As event:* and with_event: the tokens of the categories, which every event of the ontology has.
+  events: { query: { terms: { [TEXT]: ANY_EVENT_TOKENS } }, description: 'mentions tagged as an event' },
 };
 
 /** What the indices cannot answer yet, and why. Keep this in step with the indices. */

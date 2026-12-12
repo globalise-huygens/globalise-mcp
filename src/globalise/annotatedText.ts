@@ -172,7 +172,9 @@ function trimCutMarkup(fragment: string): string {
     .replace(/\[([^\]]*)$/, '$1');
 }
 
-const SNIPPET_CONTEXT = 30; // characters on each side of the hit, extended to whole words
+// Characters on each side of the hit, extended to whole words. The viewer opens the first place
+// of the document that has the snippet: the longer it is, the less often that is another place.
+const SNIPPET_CONTEXT = 90;
 
 /**
  * The text of a snippet for a link into the viewer: a short piece of plain text around the

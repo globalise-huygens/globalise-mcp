@@ -476,6 +476,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
       list.textContent = '';
       list.className = '';
       list.append(el('div', docs.matching_documents + ' documents; first ' + docs.results.length + ' by relevance:', 'note'));
+      if (!p.settlement && (data.filters && data.filters.entities || []).length > 9) list.append(el('div', 'A search takes ten records: the last of yours was left out for this place.', 'note'));
       for (const d of docs.results) {
         const item = el('div', undefined, 'doc');
         item.append(el('div', d.title || d.document_id, 't'), el('div', [d.date, d.settlement, d.document_id].filter(Boolean).join(' · '), 'note'));

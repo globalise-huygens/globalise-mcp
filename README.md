@@ -81,8 +81,9 @@ the same structure needs only the variable.
 - A concept is searched with every concept below it (the text has a token for a concept itself). A
   large group (all commodities: 4,100 concepts) is one search; its tokens are divided over `terms`
   queries of at most 30,000 bytes, because the highlighter fails on more.
-- The highlighter marks what the query itself asks for, so there is no separate highlight query.
-  For words near each other it marks the words of a match only. It marks words one by one, and the
+- The highlighter marks what the query itself asks for: the snippets of a search need no query of
+  their own, and a count of mentions marks the search without its region. For words near each
+  other it marks the words of a match only. It marks words one by one, and the
   index has no mark for where a name starts and ends: marked words next to each other are one
   mention when they are linked to the same record or concept (also over a line break), when they
   have the same class and stand on one line, or when they are the words of a phrase; the same plain
@@ -105,7 +106,8 @@ the same structure needs only the variable.
 `match_records: "links_and_names"` it is also searched by name: the names of its record, and the
 spellings that the text links to it in a random sample of 100 of its documents where they look
 like one of those names (each word of four letters or more is a word of a name, give or take a
-letter in four, or its start or end: *Zwaerdecroon*, *Oost Jndische Comp:*), each as words inside
+letter in four, or its start or end: *Zwaerdecroon*, *Oost Jndische Comp:*; one of them the last
+word of a name, which tells it apart; none a word made from a name, as *Javaanse*), each as words inside
 a tagged name (`person:(@{…} OR "henric zwaerdecroon" OR …)`; a polity as an organisation or a
 place). That finds mentions that were not linked, and homonyms. The linking is automatic, so a
 spelling can be linked to the wrong record (*Jappan* and *Iafna* to Java): a linked spelling that
@@ -113,7 +115,8 @@ looks like no name of the record is listed as `linked_spellings_not_searched` an
 Every answer with such a record has `record_matching`: which way was used, the number of documents
 for both, the names and spellings, and an instruction to ask the user which they want. On 12
 December 2026 the Company (ORG_1) had 5,393 documents by its links and 18,069 with its names;
-Hendrick Swaardecroon 8,466 and 9,196; Java (GLOB_828) 72,306 and 77,891. The search link holds
+Hendrick Swaardecroon 8,466 and 9,206; Java (GLOB_828) 72,306 and 79,357; Jan Jansz Lemmet
+(Person_769) 151 and 318 (1,411 when *Jan Jansz* alone was searched as his name). The search link holds
 the query as it was searched, names included (`recordNames`, `resembles` and `withNames` in
 `src/globalise/lookup.ts`). An id that the reference data does not have, and that no text is
 linked to, is refused.
@@ -287,9 +290,11 @@ Run it as its **own container** behind Traefik (see `Dockerfile`), not inside th
   documents) on the shared ES cluster, which also serves the portal. Mitigations built in:
   - an upstream concurrency cap per instance (`GLOBALISE_MAX_CONCURRENT_UPSTREAM`, default 8), with
     a limit on the wait for a slot (`GLOBALISE_MAX_QUEUE_MS`, 20 s);
-  - a response cache (15 min) with a budget of characters (`GLOBALISE_CACHE_CHARS`, 100 million);
+  - a response cache (15 min) with a budget of characters of answers and requests
+    (`GLOBALISE_CACHE_CHARS`, 50 million: some hundreds of MB of memory);
   - time limits: the search server stops a search after 20 s (`GLOBALISE_SEARCH_TIMEOUT_MS`), a
-    request is given up after 30 s, a tool call answers within 90 s (`GLOBALISE_TOOL_TIMEOUT_MS`);
+    request is given up after 30 s, a tool call answers within 90 s (`GLOBALISE_TOOL_TIMEOUT_MS`)
+    and no request is sent any more for a call that was stopped;
   - limits on a query: 2,000 characters, 30 wildcards or regular expressions, brackets 20 deep, 50
     lookups, no wildcard or regular expression of signs alone;
   - page-size and result-window limits;

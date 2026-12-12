@@ -18,7 +18,7 @@ type Args = { concept?: string; offset?: number; limit?: number };
 const MAX_COUNTED = 300;
 
 type Usage = {
-  concepts_below?: number;
+  concepts_below_it?: number;
   persons?: { occupation?: number; status?: number; identity?: number };
   /** As get_record and search_reference_data count them (usage.ts). */
   documents?: { documents_with_a_linked_mention?: number; linked_to_this_concept_itself?: number; documents_of_this_type?: number };
@@ -99,7 +99,11 @@ export function registerBrowseConcepts(server: McpServer) {
 
 const sum = (counts: Record<string, number | undefined> | undefined) => Object.values(counts ?? {}).reduce<number>((a, b) => a + (b ?? 0), 0);
 
-/** Usage counts for many concepts in three requests (one per index), as filters aggregations. */
+/**
+ * Usage counts for many concepts in three requests (one per index), as filters aggregations. The
+ * documents are counted as usage.ts counts them for one record (the smoke run checks that the two
+ * agree): here for up to hundreds of concepts in one request.
+ */
 async function usageOf(concepts: ConceptRef[]): Promise<Map<string, Usage>> {
   const filters = (make: (id: string) => Record<string, unknown>) => ({ filters: { filters: Object.fromEntries(concepts.map((c) => [c.id, make(c.id)])) } });
   // Each concept with the concepts below it: what a search for it names.
@@ -150,7 +154,7 @@ async function usageOf(concepts: ConceptRef[]): Promise<Map<string, Usage>> {
       // The concept itself is in its own hierarchy path, so subtract it.
       const below = count(conceptCounts, 'below', c.id);
       const usage: Usage = {
-        ...(below && below > 1 ? { concepts_below: below - 1 } : {}),
+        ...(below && below > 1 ? { concepts_below_it: below - 1 } : {}),
         persons: compact({ occupation: count(personCounts, 'occupation', c.id), status: count(personCounts, 'status', c.id), identity: count(personCounts, 'identity', c.id) }),
         documents: compact({
           documents_with_a_linked_mention: count(documentCounts, 'linked', c.id),

@@ -99,6 +99,13 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['search_documents', { query: 'event:Payment' }, refused(/not an event class/)],
   ['search_documents', { query: 'person:Person_999999999' }, refused(/no record with the id Person_999999999.*search_reference_data/)],
   ['search_documents', { entities: ['Batavia'] }, refused(/Not a place, person, ship.*search_reference_data/)],
+  ['search_documents', { query: 'place:Person_26454' }, refused(/is the id of a person.*person:Person_26454/)],
+  ['analyze_persons', { year_from: 1750, year_to: 1700 }, refused(/is after year_to/)],
+  // A pill has the label of its record, whatever it says; a place outside the reference data is said to find nothing.
+  ['search_documents', { query: '@{place|place%3AGLOB2_894|Wrong label}', page_size: 1, places_per_document: 0, snippets_per_document: 0, sort: 'date_desc', snippet_format: 'plain', show_es_query: true }, (r) =>
+    (/Jakarta \(GLOB2_894\)/.test(r.query_interpretation?.[0]?.resolved_to ?? '') && r.es_query?.query && r.results?.[0]?.date >= '1790' ? null : `the pill is not looked up, or not the latest first: ${JSON.stringify(r.query_interpretation?.[0])} ${r.results?.[0]?.date}`)],
+  ['search_documents', { query: 'slaven', settlement: 'Batavia, Surat', page_size: 2, snippets_per_document: 1, snippet_format: 'plain', geojson: true }, (r) =>
+    (r.matching_documents > 0 && r.results[0].settlement === 'Batavia, Surat' && r.geojson?.features?.length && !/\]\{/.test(r.results[0].snippets.join('')) ? null : `no documents from both settlements, or no geojson: ${r.matching_documents}`)],
   ['get_record', { id: 'Person_999999999' }, refused(/no record, scan or inventory with this id/)],
   ['get_record', { id: 'place:../../x' }, refused(/Unrecognised Globalise id/)],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_9990-9999' }, refused(/not in the documents index/)],
@@ -179,13 +186,20 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
   ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }, has('place.object_card_url', 'relations.part_of', 'relations.overlaps', 'how_to_search.including_contained_places', 'place_data_explanation')],
   ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }, documentsLink({ text: 'slaven', notInLink: /region/ })],
+  ['explore_places', { region: { near: 'GLOB2_894', radius_km: 30 }, include_unlinked: true, sort: 'distance', limit: 5 }, (r) => (r.region?.places?.length === 5 && r.region.places_in_region > r.region.places_linked_in_text ? null : 'no unlinked places around Batavia')],
   ['explore_places', { region: { within: 'Kerala' }, limit: 5 }, (r) => (r.region?.places_linked_in_text > 0 && r.region.documents_mentioning_any > 0 && r.region.places?.length === 5 ? null : `no places in Kerala: ${JSON.stringify(r.region)?.slice(0, 200)}`)],
   ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, year_from: 1700, year_to: 1710, page_size: 2 }, (r) =>
     documentsLink({ text: 'peper year:1700-1710', notInLink: /region/ })(r) ?? (r.place_search_explanation?.taken_into_account?.length && r.results?.[0]?.places?.some((p: any) => p.searched) ? null : 'no explanation of the region, or no place of it in the first document')],
   ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }, (r) => (r.search_on_globalise_nl?.query === 'peper' ? portalLink(r.search_on_globalise_nl, { notInLink: /within:Kerala/ }) : `query is not peper: ${r.search_on_globalise_nl?.query}`)],
   ['analyze_distribution', { query: 'peper', region: { bbox: { south: -9, west: 105, north: -5, east: 115 } }, dimensions: ['place'], top: 5 }, (r) =>
     (r.distributions?.place?.length === 5 && r.distributions.place[0].corpus_count >= r.distributions.place[0].count ? null : `no places in the box: ${JSON.stringify(r.distributions?.place?.[0])}`)],
-  ['analyze_distribution', { query: 'slaven', dimensions: ['year', 'archive_series'], year_from: 1700, year_to: 1705, top: 3, archive_depth: 5 }, has('distributions.year', 'distributions.archive_series')],
+  // The corpus to compare with is that of the years of the search: a decade at the edge is not compared with all of it.
+  ['analyze_distribution', { query: 'slaven', dimensions: ['year', 'decade', 'archive_series'], year_from: 1700, year_to: 1705, top: 3, archive_depth: 5 }, (r) => {
+    const decade = r.distributions?.decade?.find((d: any) => d.key === '1700');
+    const years = (r.distributions?.year ?? []).filter((y: any) => y.key >= '1700' && y.key <= '1705');
+    const sum = years.reduce((total: number, y: any) => total + y.corpus_count, 0);
+    return decade && decade.corpus_count === sum && r.corpus_is && r.distributions.archive_series?.length ? null : `the decade is compared with ${decade?.corpus_count} documents, its years with ${sum}`;
+  }],
   ['get_record', { id: 'GLOB2_937' }, has('object_card_url', 'place_context.coordinates', 'corpus_usage.documents_with_a_linked_mention')],
   ['get_record', { id: 'Person_100901' }, has('object_card_url', 'names', 'index_view')],
   ['get_record', { id: 'e0c5801f-60f4-4a54-bd3b-9f40a8f78e3e' }, has('object_card_url', 'concept.prefLabels', 'corpus_usage.what_is_counted')],
@@ -205,6 +219,9 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
       ? null
       : `the quote is not on the page, or no annotations: ${JSON.stringify(r.quote_location)}`)],
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', text: 'both', image: 'page', image_width: 300, translation: false }, has('text_normalized', 'text_diplomatic', 'viewer_url')],
+  // A passage that is narrower than the image asked for, with a word broken off at the end of a line.
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1593_0332', quote: "Zwaarde Croon Commandeur over 'T koninkrijck Jaffanapatnam", image: 'quote', annotations: false, text: 'none', translation: false }, (r) =>
+    (r.quote_location?.found && r.quote_location.matched_words === 7 && /,\d+\/\d+,\/0\/default\.jpg$/.test(r.image?.quote_crop ?? '') ? null : `the passage is not found whole: ${JSON.stringify(r.quote_location)}`)],
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_2462_1575', text: 'none', annotations: false }, (r) => translation(r.translation)],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_2462_1574-1604', text_format: 'none', translation: 'pages', max_chars: 1500, translation_from_scan: 3 }, (r) =>
     translation(r.translation) ??
@@ -216,6 +233,8 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }, (r) => portalLink(r.search_on_globalise_nl, { tab: 'persons', pills: ['@{profession|thesaurus%3A'] })],
   ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }, (r) => (r.persons_matching > 0 && r.groups?.length && r.sample_persons?.[0]?.object_card_url ? null : `no persons in Maluku: ${r.persons_matching}`)],
   ['analyze_persons', { group_by: 'status', occupation: ['soldaat'], name: 'Jan*', cross_with: 'decade', cross_top: 2, sample: 1, top: 3 }, has('groups', 'query_interpretation', 'search_on_globalise_nl.url', 'sample_persons')],
+  // A relation has no field on the portal: the link has it as a concept.
+  ['analyze_persons', { group_by: 'relation', under: 'relationship', cross_with: 'occupation', cross_under: 'Militaire beroepen', top: 3, sample: 0 }, (r) => portalLink(r.search_on_globalise_nl, { tab: 'persons', pills: ['@{concept|thesaurus%3A'] })],
   ['analyze_persons', { group_by: 'decade', place: ['GLOB2_894'], status: ['Contractant'], top: 3, sample: 0 }, (r) => (r.persons_matching >= 0 && r.query_interpretation?.length === 2 ? null : 'no place or status resolved')],
   ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }, has('results.places', 'place_data_explanation')],
   ['search_reference_data', { query: 'Mataram', kinds: ['polities', 'organisations', 'conversions'], limit: 2 }, has('results.polities')],
@@ -264,6 +283,19 @@ const answerOf = async (name: string, args: Record<string, unknown>) => {
   if (result.isError) throw new Error(`${name}: ${text}`);
   return JSON.parse(text);
 };
+// A record is counted the same by its links and with its names, where every mention is linked.
+console.log('\n=== one mention, one count');
+try {
+  const count = async (match_records: string) => (await answerOf('count_mentions', { entities: ['Person_26454'], inventory: '1422', match_records, top_documents: 1 })).top_documents?.[0];
+  const [byLinks, withNames] = [await count('links'), await count('links_and_names')];
+  const same = byLinks?.mentions > 0 && byLinks.document_id === withNames?.document_id && byLinks.mentions === withNames.mentions;
+  if (!same) failures += 1;
+  console.log(`${same ? 'the same' : 'DIFFERENT'}: ${JSON.stringify({ links: byLinks?.mentions, links_and_names: withNames?.mentions, document: byLinks?.document_id })}`);
+} catch (error) {
+  failures += 1;
+  console.log(`FAILED: ${error instanceof Error ? error.message : error}`);
+}
+
 console.log('\n=== one record, one number');
 for (const [id, kind, name] of [['Person_26454', 'persons', 'Swaardecroon'], ['GLOB2_894', 'places', 'Batavia'], ['ORG_1', 'organisations', 'Compagnie'], ['45598da5-1a81-436e-939c-80f064ea0043', 'concepts', 'merchant']] as const) {
   try {

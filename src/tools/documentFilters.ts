@@ -22,7 +22,7 @@ import { explainPlaces, type PlaceCriterion } from './placeExplanation.ts';
 
 export const regionShape = z
   .object({
-    within: z.string().optional().describe('A place id or name whose places form the region: everything recorded as part of it, at any depth (e.g. NEW_ADMIN_1076 = Kerala, GLOB_405 = Malabar coast, or "Ceylon"). explore_places shows what a place contains.'),
+    within: z.string().optional().describe('A place id or name whose places form the region: everything recorded as part of it, at any depth (e.g. NEW_ADMIN_1076 = Kerala, GLOB_405 = Malabar coast, or "Maluku"). Few places have others recorded as part of them: explore_places shows what a place contains, and whether a box or a radius covers more.'),
     bbox: z
       .object({ south: z.number().min(-90).max(90), west: z.number().min(-180).max(180), north: z.number().min(-90).max(90), east: z.number().min(-180).max(180) })
       .optional()
@@ -48,7 +48,7 @@ export const documentFilterShape = {
     .describe('Ids or URIs of reference records that must be mentioned (all of them): places (GLOB2_…), persons (Person_…), ships (gzm_ship…), organisations (ORG_…), polities (Polity_…) or thesaurus concepts (uuid). Each is found where the text links a mention to that record, in any spelling (a concept with the concepts below it). For the places inside or around a place use region.'),
   year_from: z.number().int().min(1500).max(1900).optional().describe('Earliest year (documents whose date range overlaps).'),
   year_to: z.number().int().min(1500).max(1900).optional().describe('Latest year.'),
-  settlement: z.string().optional().describe('Place of writing (the settlement a document was sent from), by its name in the index, e.g. Batavia, Ceylon, Coromandel, Bengalen, "Kaap de Goede Hoop", Ternate. A document sent from more than one settlement is found by each. Wildcards allowed.'),
+  settlement: z.string().optional().describe('Place of writing (the settlement a document was sent from), by its name in the index, e.g. Batavia, Ceylon, Coromandel, Bengalen, "Kaap de Goede Hoop", Ternate. A document sent from more than one settlement is found by each; "Batavia, Surat" finds the documents sent from both. Wildcards allowed.'),
   language: z.string().optional().describe('Language of the document, by English name or ISO 639-3 code: Dutch/nld (nearly all), French/fra, English/eng, Latin/lat, Malay/msa, Portuguese/por, ... A document can have several.'),
   inventory: z.string().optional().describe('Inventory (volume) number, e.g. 1968.'),
   document_type: z.string().optional().describe('Document type: thesaurus label (e.g. letter, resolution, daily journal) or concept id; narrower types included.'),
@@ -106,6 +106,13 @@ export interface BuiltDocumentQuery {
   spellingVariants: Record<string, unknown> | null;
   /** What the reference data says about the records and concepts of the search, with their pages; null without any. */
   referenceData: Record<string, unknown> | null;
+  /**
+   * What is marked and counted as a mention: the search without its region parameter, which only
+   * says which documents are meant. With nothing else to mark, the places of the region.
+   */
+  markQuery: Query;
+  /** The years that the search is limited to, by year_from/year_to or a year: at the top of the query; null without. */
+  years: { from: number; to: number } | null;
   /** The same search on globalise.nl/search, for the user to open and check. */
   portal: PortalSearch;
   /** Whether the search has a region, which the portal can't search: its link is the search without it. */
@@ -144,7 +151,9 @@ export function treeOfArgs(args: DocumentFilterArgs): { tree: Node | null; notes
   }
   if (unknown.length) throw new Error(`Not a place, person, ship, organisation, polity or concept id: ${unknown.join(', ')}. Use search_reference_data to find ids.`);
 
-  if (args.settlement?.trim()) clauses.push(field('settlement', args.settlement));
+  // "Batavia, Surat", as an answer shows a document that was sent from both: each of them.
+  const settlements = (args.settlement ?? '').split(',').map((part) => part.trim()).filter(Boolean);
+  if (settlements.length) clauses.push({ type: 'field', field: 'settlement', clause: settlements.length > 1 ? { type: 'and', clauses: settlements.map(valueOf) } : valueOf(settlements[0]) });
   if (args.language?.trim()) clauses.push(field('language', args.language));
   if (args.inventory?.trim()) clauses.push(field('inventory', args.inventory));
   if (args.document_type?.trim()) clauses.push(field('doctype', args.document_type));
@@ -220,6 +229,10 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
     return all.length > 1 ? { bool: { must: all } } : (all[0] ?? { match_all: {} });
   };
   const query = toQuery(tree);
+  const markQuery = tree && marksText(tree) ? compile(tree, resolved) : query;
+  // The years of the search: every year: that all of it has to be in.
+  const yearNodes = (tree?.type === 'and' ? tree.clauses : tree ? [tree] : []).filter((node): node is Extract<Node, { type: 'year' }> => node.type === 'year');
+  const years = yearNodes.length ? { from: Math.max(...yearNodes.map((node) => node.from)), to: Math.min(...yearNodes.map((node) => node.to)) } : null;
 
   // What the other ways would find, so that the user can choose: counted in one request.
   const counted = new Map<string, Node | null>([
@@ -245,7 +258,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
         ...(record.otherLinkedSpellings.length ? { linked_spellings_not_searched: record.otherLinkedSpellings } : {}),
       })),
       what_each_finds: [RECORD_MATCHING.links, RECORD_MATCHING.links_and_names],
-      names_note: 'names_of_the_record are those of the reference data. spellings_linked_to_it_in_the_text are how linked mentions of it are written in a random sample of 100 of its documents (most frequent first; those seen once are left out), where the spelling looks like one of its names: with links_and_names each of both is searched as words inside a tagged name. linked_spellings_not_searched are linked to it in that sample too, but look like no name of the record: wrong links (another place or person), or words derived from the name. They are found by the links, not searched by name.',
+      names_note: 'names_of_the_record are those of the reference data. spellings_linked_to_it_in_the_text are how linked mentions of it are written in a random sample of 100 of its documents (most frequent first; those seen once are left out), where the spelling looks like one of its names: with links_and_names each of both is searched as words inside a tagged name. linked_spellings_not_searched are linked to it in that sample too, but are not taken for a name of the record: a wrong link (another place or person), a word derived from the name, a part of a name that many share (a first name), or a spelling that is too far from the names of the record. They are found by the links, not searched by name; to search one, write it yourself (person:"…").',
       ask_the_user: RECORD_MATCHING.ask,
     };
   }
@@ -253,7 +266,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   let spellingVariants: Record<string, unknown> | null = null;
   if (words.length) {
     spellingVariants = !args.spelling_variants
-      ? { used: false, note: `The plain words (${words.join(', ')}) were searched as written. With spelling_variants=true each is also searched in its spelling variants, as the search page of the portal does. Tell the user which of the two this search is; it is their choice.` }
+      ? { used: false, note: `The plain words (${words.join(', ')}) were searched as written. With spelling_variants=true each is also searched in its spelling variants, as the search page of the portal does. How many more documents that finds is not known here: the variants are not asked for (the words would go to kweepeer) unless the option is on; a call with spelling_variants=true gives both numbers. Tell the user which of the two this search is; it is their choice.` }
       : {
           used: variants.size > 0,
           source: VARIANTS_SOURCE,
@@ -307,5 +320,5 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   // The portal adds the variants itself: the link holds the words as they were written.
   const inLink = [chosen, linkedRegion].filter((part): part is Node => part !== null);
   const portal = portalSearch({ tree: inLink.length > 1 ? { type: 'and', clauses: inLink } : (inLink[0] ?? null), notInLink, withVariants: variants.size > 0 });
-  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal, hasRegion: region && !linkedRegion };
+  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, markQuery, years, portal, hasRegion: region && !linkedRegion };
 }

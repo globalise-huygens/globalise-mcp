@@ -7,7 +7,7 @@ import { compile } from '../globalise/compile.ts';
 import { localId, recordPage, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { conceptLabels, conceptRecord, definitionFields, resolveConceptInput } from '../globalise/concepts.ts';
-import { allNames, conceptClause, namePatternClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
+import { allNames, checkYears, conceptClause, namePatternClause, periodClause, placeOrOverlapsClause, yearSpan } from '../globalise/records.ts';
 import { linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { placeDataExplanation } from './placeExplanation.ts';
 import { containedPlaces, normaliseName, placeGraph, placeName, placesMatching, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
@@ -33,7 +33,8 @@ const CLASSIFICATION_FIELDS: Record<KindKey, string[]> = {
   places: ['placeClassification'],
   ships: ['shipClassification'],
   organisations: ['organizationClassification'],
-  polities: ['polityType', 'polityPolityClassification', 'polityDynastyClassification'],
+  // As the concept: field of the portal searches the polities tab.
+  polities: ['polityType', 'polityDynastyClassification'],
   concepts: ['conceptPath'],
   conversions: ['conversionUnit', 'conversionCommodity'],
 };
@@ -118,6 +119,7 @@ export function registerSearchReferenceData(server: McpServer) {
     },
     safe(async (args: Args) => {
       const text = (args.query ?? '').trim();
+      checkYears(args.year_from, args.year_to);
       const hasPeriod = args.year_from !== undefined || args.year_to !== undefined;
       const personFilters = !!(args.occupation || args.status || args.identity);
       if (!text && !personFilters && !args.classification && !args.place && !hasPeriod) throw new Error('Give a query (a name or term) or at least one filter (classification, place, year_from/year_to, occupation, status, identity).');
@@ -151,7 +153,10 @@ export function registerSearchReferenceData(server: McpServer) {
       const graph = await placeGraph().catch(() => null);
       const place = args.place && graph ? resolvePlace(graph, args.place) : null;
       if (args.place && !place) throw new Error('The place data could not be loaded, so the place filter cannot be applied.');
-      if (place && graph) resolved.push({ field: 'place', input: args.place, resolved_to: placeName(graph, place.node.id), method: `${place.method}; records linked to it or to a place within it` });
+      if (place && graph) {
+        const overlaps = place.node.overlaps.map((id) => placeName(graph, id));
+        resolved.push({ field: 'place', input: args.place, resolved_to: placeName(graph, place.node.id), method: `${place.method}; records linked to it${overlaps.length ? `, to a record that overlaps it (${overlaps.join(', ')})` : ''} or to a place within ${overlaps.length ? 'them' : 'it'}; places: the places within it` });
+      }
 
       await Promise.all(
         kinds.map(async (key) => {
@@ -172,7 +177,7 @@ export function registerSearchReferenceData(server: McpServer) {
               return;
             }
             if (key === 'places') filter.push({ ids: { values: [...containedPlaces(graph, place.node.id, false).members].map((id) => `place:${id}`) } });
-            else filter.push(placeClause(place.node.id));
+            else filter.push(placeOrOverlapsClause(place.node));
           }
           if (hasPeriod) {
             if (!DATED.includes(key)) {
@@ -185,12 +190,17 @@ export function registerSearchReferenceData(server: McpServer) {
           const data = await esSearch<Record<string, any>>(index, { size: limit, track_total_hits: true, query });
           versions.push(...data.hits.hits.map((h) => h._index));
 
+          // The name search also takes a spelling that is close: said per result.
+          const asked = text && !/[*?]/.test(text) ? normaliseName(text).split(' ').filter(Boolean) : [];
+          const hasWords = (names: string[]) => names.some((name) => asked.every((word) => normaliseName(name).split(' ').some((part) => part.startsWith(word))));
           const items = data.hits.hits.map((hit) => {
             const id = localId(hit._id);
             const years = yearSpan(hit._source);
+            const names = allNames(index, hit._source);
             return {
               id,
-              names: allNames(index, hit._source),
+              names,
+              ...(asked.length && !hasWords(names) ? { match: `a similar spelling: no name of this record has “${text}”` } : {}),
               ...(years.from ? { years: years.from === years.to ? `${years.from}` : `${years.from}–${years.to}` } : {}),
               uri: uriFor(kind, id),
               object_card_url: recordPage(kind, id),
@@ -244,7 +254,8 @@ export function registerSearchReferenceData(server: McpServer) {
       ];
       const portal = Object.fromEntries(
         await Promise.all(
-          Object.keys(out).filter((key) => PORTAL_TABS.has(key)).map(async (key) => [key, await portalSearch({ pills, text: text || undefined, yearFrom: args.year_from, yearTo: args.year_to, tab: key })] as const),
+          // A link for each kind that has results.
+          Object.keys(out).filter((key) => PORTAL_TABS.has(key) && out[key].length).map(async (key) => [key, await portalSearch({ pills, text: text || undefined, yearFrom: args.year_from, yearTo: args.year_to, tab: key })] as const),
         ),
       );
 
@@ -255,7 +266,7 @@ export function registerSearchReferenceData(server: McpServer) {
           ? {
               search_on_globalise_nl: portal,
               search_on_globalise_nl_note:
-                'The same search on the tabs of the portal. The portal searches names in its own way (no fuzzy matching, plain words in the names), and a region that has no record of its own cannot be searched by name there, so its counts can differ from these.',
+                'The same search on the tabs of the portal. The portal searches names in its own way (plain words in the names and their spelling variants; no similar spellings as here), and a region that has no record of its own cannot be searched by name there, so its counts can differ from these.',
             }
           : {}),
         results: out,

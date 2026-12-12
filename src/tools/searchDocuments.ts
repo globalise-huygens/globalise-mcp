@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../config.ts';
 import { renderFragment, viewerHitQuery, viewerSnippet, type TextFormat } from '../globalise/annotatedText.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
-import { DATE_BEGIN, DATE_END, dateOf, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
+import { DATE_BEGIN, dateOf, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { localId, parseId, recordPage, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
 import { documentTranslations, locateTranslationSnippets } from '../globalise/translations.ts';
@@ -30,7 +30,7 @@ interface DocSource {
 const SORTS = {
   relevance: undefined,
   date_asc: [{ [DATE_BEGIN]: 'asc' }, '_score'],
-  date_desc: [{ [DATE_END]: 'desc' }, '_score'],
+  date_desc: [{ [DATE_BEGIN]: 'desc' }, '_score'],
 } as const;
 
 // The highlighter reads at most a million characters of a text to mark it, and fails the part of
@@ -46,6 +46,8 @@ const SIDE_TIMEOUT_MS = 10_000;
 // seconds (18 s for the places of a document of 916 scans, 0.1 s for one of 148): such a document
 // is returned without its mentions and places, and says so.
 const LARGE_DOCUMENT_SCANS = 300;
+// The search that a viewer link carries, to this length: every result has one.
+const MAX_VIEWER_QUERY = 400;
 
 /** The id of a concept given as its URI (the `type` of a document). */
 const conceptIdOf = (uri: string): string => parseId(uri)?.id ?? localId(uri);
@@ -74,7 +76,7 @@ export function registerSearchDocuments(server: McpServer) {
         'Search the Globalise corpus of machine-transcribed VOC documents (mostly 1605–1794), with the query language of globalise.nl/search: by text; by the persons, places, ships, organisations and polities that the text is linked to (by id) or names (by name); by occupations, statuses, commodities, ship types and other thesaurus concepts; by events of the event ontology; by date, place of writing, language, inventory and document type; and (with translation:( … )) by words in the English machine translation. Returns documents with highlighted snippets (matches in «»; a document that is found by its metadata or translation alone has document_start, its first words, in their place), snippets of the translation with the scan each is on, dates, document types, languages, ids and viewer links; when there are text matches, the viewer link opens the scan of the first snippet with the matched words highlighted. The text is early-modern Dutch: search with period spellings and variants. Results are documents, not individual mentions.',
       inputSchema: {
         ...documentFilterShape,
-        sort: z.enum(['relevance', 'date_asc', 'date_desc']).default('relevance'),
+        sort: z.enum(['relevance', 'date_asc', 'date_desc']).default('relevance').describe('By relevance, or by the first date of a document.'),
         page: z.number().int().min(1).max(400).default(1),
         page_size: z.number().int().min(1).max(25).default(10),
         snippets_per_document: z.number().int().min(0).max(5).default(3),
@@ -148,7 +150,7 @@ export function registerSearchDocuments(server: McpServer) {
       const [mentions, docPlaces, graph, typeLabels, translated] = await Promise.all([
         // Mentions per document: the words that the query marks.
         wantsMentions
-          ? optional('the mentions per document: mentions and spellings are missing; count_mentions counts them', mentionsForDocuments(built.query, uris, { timeoutMs: SIDE_TIMEOUT_MS }).then((found) => found as Map<string, MentionTally> | null), null)
+          ? optional('the mentions per document: mentions and spellings are missing; count_mentions counts them', mentionsForDocuments(built.query, uris, { timeoutMs: SIDE_TIMEOUT_MS, mark: built.markQuery }).then((found) => found as Map<string, MentionTally> | null), null)
           : null,
         // Linked places per document: the words with a link to a place.
         placesPer > 0
@@ -164,7 +166,8 @@ export function registerSearchDocuments(server: McpServer) {
       const searched = built.searchedPlaces;
       // The viewer runs the search itself on the document, as the links of the portal's result list do, and
       // marks what it finds. A region is no part of that search: then the words that were marked here.
-      const viewerQuery = built.hasRegion ? null : built.portal.query;
+      // Nor a search that is too long for an address (a record with all its names): then also the marked words.
+      const viewerQuery = built.hasRegion || built.portal.query.length > MAX_VIEWER_QUERY ? null : built.portal.query;
 
       const results = response.hits.hits.map((hit) => {
         const s = hit._source;

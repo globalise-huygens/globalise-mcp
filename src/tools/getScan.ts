@@ -61,7 +61,9 @@ export function registerGetScan(server: McpServer) {
       const inQuote = located?.htr ? annotations.filter((a) => a.id && a.htr && a.htr.start < located.htr!.end && located.htr!.start < a.htr.end) : [];
       const textMode = args.text ?? 'normalized';
       const width = args.image_width ?? 1200;
-      const cropUrl = located && image ? iiifImageUrl(image.service, { region: located.region, width: Math.min(width, 1600) }) : null;
+      // The image server does not enlarge: a crop is as wide as its region at most.
+      const regionWidth = located ? Number(located.region.split(',')[2]) : 0;
+      const cropUrl = located && image ? iiifImageUrl(image.service, { region: located.region, width: Math.max(1, Math.min(width, 1600, regionWidth || width)) }) : null;
 
       const translation = args.translation === false || !inDocument ? null : await pageTranslation(inDocument.document_id, ref.scanId).then((t) => t ?? 'none' as const, (error: unknown) => ({ error: String(error instanceof Error ? error.message : error) }));
       const scansInDocument = inDocument ? documentScanIds(inDocument.document_id) : [];
@@ -93,13 +95,14 @@ export function registerGetScan(server: McpServer) {
                     found: true,
                     matched_words: located.matchedWords,
                     quote_words: located.quoteWords,
+                    ...(located.matchedWords < located.quoteWords ? { partly: `${located.matchedWords} of the ${located.quoteWords} words of the quote are in this passage: read transcribed_as to see whether it is the passage that is meant.` } : {}),
                     transcribed_as: located.matchedText,
                     iiif_region: located.region,
                     ...(inQuote.length
                       ? { annotations_in_passage: inQuote.slice(0, 10).map((a) => ({ text: a.quote, type: a.type, viewer_url: viewerUrlForScan(ref.scanId, a.id) })), note: 'Each viewer_url opens the scan with that mention in the passage highlighted.' }
                       : {}),
                   }
-                : { found: false, note: 'Passage not found on this page; it may be on a neighbouring scan (try get_document with locate_quote).' },
+                : { found: false, note: 'Passage not found on this page, in the Dutch transcription (a quote from the translation is not looked for); it may be on a neighbouring scan (try get_document with locate_quote), or be transcribed differently (compare with text_normalized).' },
             }
           : {}),
         ...(textMode === 'normalized' || textMode === 'both' ? { text_normalized: transcription.normalized } : {}),
@@ -139,11 +142,15 @@ export function registerGetScan(server: McpServer) {
 
       const wantImage = args.image ?? 'none';
       if (wantImage !== 'none' && image) {
-        const url = wantImage === 'quote' ? cropUrl : iiifImageUrl(image.service, { width });
+        const url = wantImage === 'quote' ? cropUrl : iiifImageUrl(image.service, { width: image.width ? Math.min(width, image.width) : width });
         if (url) {
-          const fetched = await fetchImageBase64(url);
-          content.push({ type: 'image', data: fetched.data, mimeType: fetched.mimeType });
-          content.push({ type: 'text', text: `Image above: ${wantImage === 'quote' ? 'crop around the quoted passage' : 'full page'} of ${ref.scanId} (${url}).` });
+          // Without the image the page and its text are still the answer.
+          const fetched = await fetchImageBase64(url).catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+          if (typeof fetched === 'string') content.push({ type: 'text', text: `The image could not be fetched (${fetched}); the answer above stands. Its address: ${url}` });
+          else {
+            content.push({ type: 'image', data: fetched.data, mimeType: fetched.mimeType });
+            content.push({ type: 'text', text: `Image above: ${wantImage === 'quote' ? 'crop around the quoted passage' : 'full page'} of ${ref.scanId} (${url}).` });
+          }
         } else {
           content.push({ type: 'text', text: 'No crop available: the quote was not located on this page.' });
         }

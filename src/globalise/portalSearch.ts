@@ -10,6 +10,7 @@
 import { config } from '../config.ts';
 import { fieldOf } from './documentFields.ts';
 import { encodePill, leaves, rewrite, toParts, type Node, type Part, type Pill } from './query.ts';
+import { expandableWords } from './variants.ts';
 
 export interface PortalSearch {
   /** Opens the search on globalise.nl. */
@@ -78,7 +79,8 @@ export function portalSearch(input: PortalSearchInput): PortalSearch {
       })
     : null;
   for (const region of regions) notInLink.push(`within:${region} (every place in it): the portal finds a place itself, not the places within it, so the link searches without the region`);
-  if (leaves(tree).some(({ field, node, inTranslation }) => field === null && node.type === 'term' && !inTranslation)) differences.push(input.withVariants ? SPELLING_USED : SPELLING);
+  // Only for the words that get variants there: not a number, and not what stands next to NOT IN.
+  if (expandableWords(tree).length) differences.push(input.withVariants ? SPELLING_USED : SPELLING);
 
   const pill = ({ field, id, label }: Pill): Node => ({ type: 'entity', field, id, label });
   const clauses: Node[] = [

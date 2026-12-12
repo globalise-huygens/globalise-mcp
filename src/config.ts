@@ -54,12 +54,15 @@ export const config = {
   toolTimeoutMs: envInt('GLOBALISE_TOOL_TIMEOUT_MS', 90_000),
   /** Largest request body, gzipped, that the search server takes (1 MiB; measured by the portal on 11 December 2026). */
   maxRequestBytes: envInt('GLOBALISE_MAX_REQUEST_BYTES', 1_000_000),
-  /** Largest JSON-LD record we parse; some ship records are several MB. */
+  /** Largest JSON-LD record we parse, in characters; some ship records are several MB. */
   maxRecordBytes: envInt('GLOBALISE_MAX_RECORD_BYTES', 25_000_000),
   /** Entries kept in the in-memory response cache. */
   cacheEntries: envInt('GLOBALISE_CACHE_ENTRIES', 500),
-  /** The most characters of answers that the response cache holds together (some records are several MB each). */
-  cacheChars: envInt('GLOBALISE_CACHE_CHARS', 100_000_000),
+  /**
+   * The most characters of answers and their requests that the response cache holds together (some
+   * records are several MB each). In memory the parsed answers take two to four times this.
+   */
+  cacheChars: envInt('GLOBALISE_CACHE_CHARS', 50_000_000),
   /** How long cached upstream responses are reused. */
   cacheTtlMs: envInt('GLOBALISE_CACHE_TTL_MS', 15 * 60_000),
 

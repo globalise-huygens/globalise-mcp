@@ -3,7 +3,7 @@ import type { IndexKey } from '../config.ts';
 import { config, INDICES } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { LruCache } from '../util/cache.ts';
-import { UpstreamError } from '../util/http.ts';
+import { toolCall, UpstreamError } from '../util/http.ts';
 
 /** What every answer carries, so users can see where data came from and how far to trust it. */
 export interface Provenance {
@@ -67,14 +67,16 @@ function errorResult(error: unknown): CallToolResult {
 export function safe<A>(handler: (args: A) => Promise<CallToolResult>): (args: A) => Promise<CallToolResult> {
   return async (args: A) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // The requests of this call know it by this: once it is stopped, no new one is sent for it.
+    const call = { stopped: false };
     const tooLong = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`This call took longer than ${Math.round(config.toolTimeoutMs / 1000)} seconds and was stopped; nothing was returned. Narrow it (fewer documents, a year range, a smaller page or sample) or ask for less in one call.`)),
-        config.toolTimeoutMs,
-      );
+      timer = setTimeout(() => {
+        call.stopped = true;
+        reject(new Error(`This call took longer than ${Math.round(config.toolTimeoutMs / 1000)} seconds and was stopped; nothing was returned. Narrow it (fewer documents, a year range, a smaller page or sample) or ask for less in one call.`));
+      }, config.toolTimeoutMs);
     });
     try {
-      const work = handler(args);
+      const work = toolCall.run(call, () => handler(args));
       // What still fails after the call was stopped has nowhere to go.
       work.catch(() => undefined);
       return await Promise.race([work, tooLong]);

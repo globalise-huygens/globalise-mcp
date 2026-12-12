@@ -18,7 +18,7 @@
 import type { IndexKey } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
 import { linkedQuery, lookupKey, nothingResolved, type Resolved } from './compile.ts';
-import { ENTITY_CLASSES, fieldOf, findEventToken, languageCode, languageName, recordOf, settlementParts, type FieldSearch } from './documentFields.ts';
+import { ENTITY_CLASSES, FIELD_OF_KIND, fieldOf, findEventToken, languageCode, languageName, recordOf, settlementParts, type FieldSearch } from './documentFields.ts';
 import { countBody, countOf, esMsearch, esSearch } from './es.ts';
 import { esId, localId, parseId, wayLevels, type EntityKind } from './ids.ts';
 import { resolveRegion, type RegionSpec } from './places.ts';
@@ -200,13 +200,23 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
   const resolutions: Resolution[] = [];
   if (!input) return { tree: null, resolved, resolutions };
 
-  // 1. Ids as the value of a field of their kind are the records themselves.
+  // 1. Ids as the value of a field of their kind are the records themselves. A picked record
+  // (a pill) is looked up as well: its label is that of the record, not what the pill says.
   const recordIds = new Map<IndexKey, string[]>();
+  const RECORD_KINDS: EntityKind[] = ['person', 'place', 'ship', 'group', 'polity', 'thesaurus'];
   const idOf = (node: Node, field: string | null): { index: IndexKey; kind: EntityKind; id: string } | null => {
-    if (!field || (node.type !== 'term' && node.type !== 'phrase')) return null;
-    const record = recordOf(fieldOf(field).search);
-    const parsed = record ? parseId(node.value) : null;
-    return record && parsed?.kind === record.kind ? { index: record.index, kind: record.kind, id: parsed.id } : null;
+    const of = node.type === 'entity' ? node.field : field;
+    const value = node.type === 'entity' ? node.id : node.type === 'term' || node.type === 'phrase' ? node.value : null;
+    if (!of || value === null) return null;
+    const record = recordOf(fieldOf(of).search);
+    // A place that is no record of ours (GeoNames, from a filter of the portal) has an address as its id.
+    const parsed = record && !value.includes('://') ? parseId(value) : null;
+    if (!record || !parsed || !RECORD_KINDS.includes(parsed.kind)) return null;
+    if (parsed.kind !== record.kind) {
+      const own = FIELD_OF_KIND[parsed.kind];
+      throw new Error(`${parsed.id} is the id of a ${parsed.kind === 'group' ? 'organisation' : parsed.kind === 'thesaurus' ? 'concept' : parsed.kind}, so it can’t be the value of “${of}:”. Write ${own}:${parsed.id}${parsed.kind === 'thesaurus' ? ' (or the field of its kind: profession:, status:, commodity:, …)' : ''}.`);
+    }
+    return { index: record.index, kind: record.kind, id: parsed.id };
   };
   rewrite(input, (node, field) => {
     const found = idOf(node, field);
@@ -235,7 +245,9 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
   }
   const tree = rewrite(input, (node, field) => {
     const found = idOf(node, field);
-    return found ? { type: 'entity', field: field!, id: esId(found.kind, found.id), label: labels.get(found.index)?.get(found.id) ?? found.id } : node;
+    if (!found) return node;
+    const given = node.type === 'entity' ? node.label : found.id;
+    return { type: 'entity', field: node.type === 'entity' ? node.field : field!, id: esId(found.kind, found.id), label: labels.get(found.index)?.get(found.id) ?? given };
   });
 
   const lookups = leaves(tree).filter(({ field, node }) => field && ['concept', 'link', 'region'].includes(fieldOf(field).search.by) && node.type !== 'any' && node.type !== 'year').length;
@@ -257,6 +269,9 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
 
       switch (search.by) {
         case 'mention':
+          if (node.type === 'entity' && node.id.includes('://')) {
+            return void note({ resolved_to: `${node.label}: no record of Globalise (${node.id})`, method: `a place outside the reference data has no record of its own, so no text is linked to it: this finds nothing. For its name as words, write ${name}:"${node.label}"` });
+          }
           if (node.type === 'entity') {
             const withoutRecord = linkedToUnknown.get(node.id);
             note({
@@ -282,8 +297,11 @@ export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
           resolved.concepts.set(key, { ids, withNarrower });
           const which = node.type === 'entity' ? 'this concept' : `every concept with this label${search.roots ? ` among the concepts of ${name}:` : ''}`;
           const asWords = node.type !== 'entity' && search.classes ? `; also the word itself inside a mention tagged as ${classes(search)}` : '';
+          if (!concepts.length) {
+            return void note({ resolved_to: 'no concept with this label', method: `no concept${search.roots ? ` among those of ${name}:` : ''} has this label${asWords ? `, so only the word itself is searched, inside a mention tagged as ${classes(search)}` : ': this finds nothing'}. search_reference_data (kinds: ["concepts"]) and browse_concepts find concepts` });
+          }
           return void note({
-            resolved_to: concepts.length ? listed(concepts) : 'no concept with this label',
+            resolved_to: listed(concepts),
             method: search.inText
               ? `${which}, with the ${withNarrower.length - ids.length || 'no'} concept(s) below ${ids.length === 1 ? 'it' : 'them'} (browse_concepts lists them), where a word of the text is linked to one of them${asWords}`
               // The document has the way to its type, so a type is found with every type below it.
@@ -354,20 +372,45 @@ function difference(a: string, b: string): number {
   return row[b.length];
 }
 
-const wordsOf = (name: string) => name.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+// The words of a name as they are compared: without the differences of spelling that say nothing
+// in these texts. `letters`: i/j/y, u/v/w, c/k, s/z, th/t as one; `sounds`: also ae/aa and a
+// double vowel as one (Zwaerdecroon, Seeventhien).
+interface Word {
+  letters: string;
+  sounds: string;
+}
+const wordsOf = (name: string): Word[] =>
+  name
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .map((word) => {
+      const letters = word.replace(/ij/g, 'y').replace(/[jy]/g, 'i').replace(/[vw]/g, 'u').replace(/ck|[cq]/g, 'k').replace(/z/g, 's').replace(/th/g, 't');
+      return { letters, sounds: letters.replace(/ae/g, 'a').replace(/([aeou])\1/g, '$1') };
+    });
 
 /**
- * Whether a spelling looks like a name: each of its words of four letters or more is a word of
- * one of the names, give or take a letter in four (Zwaerdecroon for Swaardecroon, a surname
- * alone), or the start or the end of one (Comp for Compagnie, Oost Jndische for Oostindische).
- * Not Jappan for Java, and not a word that is derived from a name (Javaanse).
+ * Whether a spelling that the text links to a record looks like a name of it, so that it can be
+ * searched as a name of the record:
+ * - each of its words of four letters or more is a word of one of the names, give or take a letter
+ *   in four (none in a word under five letters), or the start or the end of one (Comp for
+ *   Compagnie, Oost Jndische for Oostindische, Swaarde Croon);
+ * - one of them is, in that way, the last word of a name: the word that tells it apart. A first
+ *   name and a patronymic alone (Jan Jansz for Jan Jansz Lemmet) are every man of that name;
+ * - no word is a name with an ending that makes another word of it (Javaan, Javaanse, Bataviase);
+ *   a plural or a case is the name still (-s, -n, -en, -e).
  */
 export function resembles(spelling: string, names: string[]): boolean {
-  const known = [...new Set(names.flatMap(wordsOf))];
-  const words = wordsOf(spelling).filter((word) => word.length >= 4);
-  const alike = (word: string, name: string) => difference(word, name) <= Math.floor(Math.max(word.length, name.length) / 4);
-  const partOf = (word: string, name: string) => name.length > word.length && [name.slice(0, word.length), name.slice(-word.length)].some((part) => difference(word, part) <= Math.floor(word.length / 4));
-  return words.length > 0 && words.every((word) => known.some((name) => alike(word, name) || partOf(word, name)));
+  const known = names.map(wordsOf).filter((words) => words.length);
+  const all = known.flat();
+  const last = known.map((words) => words.at(-1)!);
+  const words = wordsOf(spelling).filter((word) => word.sounds.length >= 4);
+  const allowed = (length: number) => (length < 5 ? 0 : length < 8 ? 1 : Math.floor(length / 4));
+  const derived = (word: Word, name: Word) => word.letters.length > name.letters.length && word.letters.startsWith(name.letters) && !/^(?:s|n|en|e)$/.test(word.letters.slice(name.letters.length));
+  const alike = (word: Word, name: Word) => !derived(word, name) && difference(word.sounds, name.sounds) <= allowed(Math.max(word.sounds.length, name.sounds.length));
+  const partOf = ({ sounds: word }: Word, { sounds: name }: Word) => name.length > word.length && [name.slice(0, word.length), name.slice(-word.length)].some((part) => difference(word, part) <= allowed(word.length));
+  const fits = (word: Word, among: Word[]) => among.some((name) => alike(word, name) || partOf(word, name));
+  return words.length > 0 && words.every((word) => fits(word, all)) && words.some((word) => fits(word, last));
 }
 
 /**
