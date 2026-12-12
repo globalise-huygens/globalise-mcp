@@ -2,7 +2,7 @@
 // diplomatic HTR text), and the entity/event annotations the NLP pipeline made on that page.
 
 import { config } from '../config.ts';
-import { fetchJson, withUpstreamSlot } from '../util/http.ts';
+import { fetchJson, UpstreamError, withUpstreamSlot } from '../util/http.ts';
 import { iiifImageUrl, scanRef, viewerUrlForScan, type ScanRef } from './ids.ts';
 import { labelOf } from './linkedart.ts';
 
@@ -232,9 +232,11 @@ export function scanLinks(scanId: string) {
 
 /** Downloads a (scaled) scan image for multimodal models. */
 export function fetchImageBase64(url: string): Promise<{ data: string; mimeType: string; bytes: number }> {
-  return withUpstreamSlot(async () => {
-    const response = await fetch(url, { headers: { 'User-Agent': config.userAgent }, signal: AbortSignal.timeout(config.requestTimeoutMs) });
-    if (!response.ok) throw new Error(`Image request failed: ${response.status} ${url}`);
+  return withUpstreamSlot(url, async () => {
+    const response = await fetch(url, { headers: { 'User-Agent': config.userAgent }, signal: AbortSignal.timeout(config.requestTimeoutMs) }).catch((error: unknown) => {
+      throw new UpstreamError(`Could not reach the image server ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`, 0, url);
+    });
+    if (!response.ok) throw new UpstreamError(`The image server answered ${response.status} for ${url}`, response.status, url);
     const buffer = Buffer.from(await response.arrayBuffer());
     return { data: buffer.toString('base64'), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/jpeg', bytes: buffer.length };
   });

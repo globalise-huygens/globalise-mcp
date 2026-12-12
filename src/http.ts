@@ -7,9 +7,16 @@ import { createMcpFetchHandler } from './fetchHandler.ts';
 
 const port = Number.parseInt(process.env.PORT ?? '3001', 10);
 const hostname = process.env.HOST ?? '0.0.0.0';
-const requestsPerMinute = Number.parseInt(process.env.GLOBALISE_RATE_LIMIT_PER_MINUTE ?? '60', 10);
+const number = (key: string, fallback: number) => {
+  const value = Number.parseInt(process.env[key] ?? '', 10);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+};
 
-const handler = createMcpFetchHandler({ path: process.env.MCP_PATH ?? '/mcp', requestsPerMinute });
+const handler = createMcpFetchHandler({
+  path: process.env.MCP_PATH ?? '/mcp',
+  requestsPerMinute: number('GLOBALISE_RATE_LIMIT_PER_MINUTE', 60),
+  trustedProxies: number('GLOBALISE_TRUSTED_PROXIES', 1),
+});
 
 const server = serve({ port, hostname, fetch: handler });
 await server.ready();

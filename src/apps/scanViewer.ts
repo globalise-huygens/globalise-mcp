@@ -32,9 +32,10 @@ const RESOURCE_META = {
 
 let cachedHtml: string | null = null;
 
+// The library inside a <script>: without its source map, and it must not close the tag early.
 function openSeadragonSource(): string {
   const path = createRequire(import.meta.url).resolve('openseadragon/build/openseadragon/openseadragon.min.js');
-  return readFileSync(path, 'utf8').replace(/\/\/# sourceMappingURL=.*$/m, '');
+  return readFileSync(path, 'utf8').replace(/\/\/# sourceMappingURL=.*$/m, '').replace(/<\/(script)/gi, '<\\/$1');
 }
 
 export function registerScanViewer(server: McpServer) {

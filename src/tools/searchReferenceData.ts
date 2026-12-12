@@ -7,7 +7,7 @@ import { compile, linkedQuery } from '../globalise/compile.ts';
 import { localId, objectCardUrl, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { conceptLabels, resolveConceptInput } from '../globalise/concepts.ts';
-import { allNames, conceptClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
+import { allNames, conceptClause, namePatternClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
 import { definitionOf } from '../globalise/referenceContext.ts';
 import { placeDataExplanation } from './placeExplanation.ts';
 import { containedPlaces, normaliseName, placeGraph, placeName, placesMatching, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
@@ -56,7 +56,7 @@ type Args = {
 };
 
 function nameQuery(text: string): EsQuery {
-  if (/[*?]/.test(text)) return { query_string: { query: text, fields: ['title', 'label'], default_operator: 'AND' } };
+  if (/[*?]/.test(text)) return namePatternClause(text, ['title', 'label']);
   return {
     bool: {
       should: [

@@ -40,8 +40,11 @@ export interface ParsedId {
 }
 
 const KINDS: EntityKind[] = ['document', 'scan', 'inventory', 'person', 'place', 'group', 'polity', 'ship', 'voyage', 'thesaurus', 'conversion'];
-const SCAN_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)$/;
-const DOCUMENT_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)-(\d+)$/;
+const SCAN_RE = /^(NL-HaNA_[\d.]+)_([0-9A-Za-z]+)_(\d+)$/;
+const DOCUMENT_RE = /^(NL-HaNA_[\d.]+)_([0-9A-Za-z]+)_(\d+)-(\d+)$/;
+// An id is letters, digits and _ . + - (every id of the indices is). It becomes a part of the
+// address of a record, which the id service redirects to the object store: nothing else may get there.
+const ID_RE = /^[\w.+-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const uriFor = (kind: EntityKind, id: string): string => `${config.dataBase}/${kind === 'scan' ? 'canvas' : kind}:${id}`;
@@ -71,11 +74,12 @@ export function parseId(input: string): ParsedId | null {
 
   const prefixed = /^([a-z]+):(.+)$/.exec(value);
   if (prefixed) {
-    const prefix = prefixed[1] === 'canvas' ? 'scan' : prefixed[1] === 'organisation' ? 'group' : prefixed[1];
+    if (!ID_RE.test(prefixed[2])) return null;
+    const prefix = prefixed[1] === 'canvas' ? 'scan' : prefixed[1] === 'organisation' ? 'group' : prefixed[1] === 'concept' ? 'thesaurus' : prefixed[1];
     const kind = KINDS.find((k) => k === prefix);
     if (kind) return { kind, id: prefixed[2], uri: uriFor(kind, prefixed[2]) };
-    if (prefixed[1] === 'concept') return { kind: 'thesaurus', id: prefixed[2], uri: uriFor('thesaurus', prefixed[2]) };
   }
+  if (!ID_RE.test(value)) return null;
 
   const kind = guessKind(value);
   return kind ? { kind, id: value, uri: uriFor(kind, value) } : null;

@@ -52,8 +52,11 @@ export interface Parsed {
 const MAX_FUZZY = 2;
 const MAX_DISTANCE = 1000;
 const MAX_BOOST = 1000;
-// More brackets or NOTs inside each other than anyone writes; deeper is refused, not followed.
-const MAX_DEPTH = 50;
+// More brackets or NOTs inside each other than anyone writes; deeper is refused, not followed
+// (the search server takes queries of 30 levels).
+const MAX_DEPTH = 20;
+// Each wildcard, ~ and regular expression is looked up in every word of the index: a query has a few.
+const MAX_PATTERNS = 30;
 
 // A character of a word: anything but white space and the signs of the language.
 const WORD = String.raw`[^ \t\n\r()\[\]{}"/~^:\\@,]`;
@@ -478,6 +481,8 @@ export function parse(input: string): Parsed {
   if (tree) {
     validate(tree);
     checkSearchable(tree);
+    const patterns = leaves(tree).filter(({ node }) => node.type === 'wildcard' || node.type === 'fuzzy' || node.type === 'regex').length;
+    if (patterns > MAX_PATTERNS) throw new Error(`A query can have ${MAX_PATTERNS} words with a wildcard, a ~ or a regular expression at most; this one has ${patterns}.`);
   }
   return { tree, notes: [...new Set(parser.notes)] };
 }

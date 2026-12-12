@@ -11,18 +11,23 @@ export class RateLimiter {
     this.refillPerMs = perWindow / windowMs;
   }
 
-  /** Takes one token. Returns 0 when allowed, otherwise the milliseconds until a token is available. */
-  take(key: string, now = Date.now()): number {
+  /**
+   * Takes `count` tokens (one per tool call of a request). Returns 0 when allowed, otherwise the
+   * milliseconds until they are available. More than a whole bucket is never allowed.
+   */
+  take(key: string, now = Date.now(), count = 1): number {
     const bucket = this.buckets.get(key) ?? { tokens: this.capacity, updated: now };
     bucket.tokens = Math.min(this.capacity, bucket.tokens + (now - bucket.updated) * this.refillPerMs);
     bucket.updated = now;
     this.buckets.set(key, bucket);
     if (this.buckets.size > 10_000) this.prune(now);
-    if (bucket.tokens >= 1) {
-      bucket.tokens -= 1;
+    // More than a whole bucket never fits: wait for a full one, and send fewer calls at once.
+    if (count > this.capacity) return Math.ceil(this.capacity / this.refillPerMs);
+    if (bucket.tokens >= count) {
+      bucket.tokens -= count;
       return 0;
     }
-    return Math.ceil((1 - bucket.tokens) / this.refillPerMs);
+    return Math.ceil((count - bucket.tokens) / this.refillPerMs);
   }
 
   private prune(now: number) {

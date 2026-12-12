@@ -5,7 +5,7 @@ import { conceptLabels, conceptRecord, resolveConceptInput, type ResolvedConcept
 import { esSearch, type EsQuery } from '../globalise/es.ts';
 import { localId, objectCardUrl, uriFor, wayLeaves } from '../globalise/ids.ts';
 import { placeGraph, placeName, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
-import { conceptClause, displayName, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
+import { conceptClause, displayName, namePatternClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
 import { portalSearch } from '../globalise/portalSearch.ts';
 import type { Pill } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
@@ -102,7 +102,7 @@ export function registerAnalyzePersons(server: McpServer) {
       if (period) filter.push(period);
       if (args.name?.trim()) {
         const text = args.name.trim();
-        filter.push(/[*?]/.test(text) ? { query_string: { query: text, default_field: 'title', default_operator: 'AND' } } : { match: { title: { query: text, operator: 'and' } } });
+        filter.push(/[*?]/.test(text) ? namePatternClause(text, ['title']) : { match: { title: { query: text, operator: 'and' } } });
       }
 
       const groups = await groupsFor(groupBy, args.under, filter, resolutions, graph);

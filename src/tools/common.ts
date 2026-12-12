@@ -1,6 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { IndexKey } from '../config.ts';
-import { INDICES } from '../config.ts';
+import { config, INDICES } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { LruCache } from '../util/cache.ts';
 import { UpstreamError } from '../util/http.ts';
@@ -53,20 +53,35 @@ export function json(data: unknown): CallToolResult {
 
 export function errorResult(error: unknown): CallToolResult {
   const message = error instanceof UpstreamError
-    ? `Globalise service error: ${error.message}${error.status === 429 || error.status >= 500 ? ' (the service may be busy; try again shortly or narrow the request)' : ''}`
+    ? `Globalise service error: ${error.message}${error.status === 429 || error.status >= 500 ? ' (the service may be busy; try again shortly or narrow the request)' : error.status === 0 ? ' (the request did not get an answer in time or the service is down; try again, or narrow the request if it was a broad search)' : ''}`
     : error instanceof Error
       ? error.message
       : String(error);
   return { isError: true, content: [{ type: 'text', text: message }] };
 }
 
-/** Wraps a tool handler so failures become readable tool errors instead of protocol errors. */
+/**
+ * Wraps a tool handler so failures become readable tool errors instead of protocol errors, and so
+ * that a call answers within config.toolTimeoutMs: with what took too long, not with silence.
+ */
 export function safe<A>(handler: (args: A) => Promise<CallToolResult>): (args: A) => Promise<CallToolResult> {
   return async (args: A) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tooLong = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`This call took longer than ${Math.round(config.toolTimeoutMs / 1000)} seconds and was stopped; nothing was returned. Narrow it (fewer documents, a year range, a smaller page or sample) or ask for less in one call.`)),
+        config.toolTimeoutMs,
+      );
+    });
     try {
-      return await handler(args);
+      const work = handler(args);
+      // What still fails after the call was stopped has nowhere to go.
+      work.catch(() => undefined);
+      return await Promise.race([work, tooLong]);
     } catch (error) {
       return errorResult(error);
+    } finally {
+      clearTimeout(timer);
     }
   };
 }

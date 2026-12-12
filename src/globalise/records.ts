@@ -58,6 +58,23 @@ export function allNames(index: IndexKey, source: { label?: unknown; title?: unk
   return [...new Set([label, ...titles].filter(Boolean))];
 }
 
+/**
+ * Records with every word of a name in one of their name fields; a word with `*` or `?` is a
+ * pattern for one word of a name. The words are values of a query, never a query string: nothing
+ * that is typed is read as syntax of the search server.
+ */
+export function namePatternClause(text: string, fields: readonly string[]): Record<string, unknown> {
+  const inAny = (queries: Record<string, unknown>[]) => (queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } });
+  const words = text.split(/\s+/).filter(Boolean);
+  return {
+    bool: {
+      must: words.map((word) =>
+        inAny(fields.map((field) => (/[*?]/.test(word) ? { wildcard: { [field]: { value: word.toLowerCase(), case_insensitive: true } } } : { match: { [field]: { query: word } } }))),
+      ),
+    },
+  };
+}
+
 /** Records with this concept, or one below it, in a hierarchy field (any way). */
 export const conceptClause = (field: string, conceptId: string) => ({ match_phrase: { [field]: `thesaurus:${localId(conceptId)}` } });
 

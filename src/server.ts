@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { registerMapViewer } from './apps/mapViewer.ts';
 import { registerScanViewer } from './apps/scanViewer.ts';
+import { VERSION } from './config.ts';
 import { SERVER_INSTRUCTIONS, TOPICS, type Topic } from './knowledge.ts';
 import { registerAnalyzeDistribution } from './tools/analyzeDistribution.ts';
 import { registerAnalyzePersons } from './tools/analyzePersons.ts';
@@ -18,7 +19,7 @@ import { registerSearchDocuments } from './tools/searchDocuments.ts';
 import { registerSearchReferenceData } from './tools/searchReferenceData.ts';
 
 export const SERVER_NAME = 'globalise';
-export const SERVER_VERSION = '0.3.0';
+export const SERVER_VERSION = VERSION;
 
 /** Builds a fully configured MCP server. Cheap enough to create per request in stateless HTTP mode. */
 export function createServer(): McpServer {

@@ -30,11 +30,13 @@ export function encodeBody(body: string, url = ''): { body: string | Uint8Array<
   return { body: new Uint8Array(zipped), gzipped: true };
 }
 
-const upstream = new Semaphore(config.maxConcurrentUpstream);
+const upstream = new Semaphore(config.maxConcurrentUpstream, config.maxQueueMs);
+const busy = (url: string) => () => new UpstreamError(`This server has too many requests to the Globalise services waiting (more than ${Math.round(config.maxQueueMs / 1000)} s); the request to ${new URL(url).host} was not sent`, 503, url);
 
 /** Runs any other upstream call (e.g. image downloads) under the same concurrency cap. */
-export const withUpstreamSlot = <T>(task: () => Promise<T>): Promise<T> => upstream.run(task);
-const cache = new LruCache<unknown>(config.cacheEntries, config.cacheTtlMs);
+export const withUpstreamSlot = <T>(url: string, task: () => Promise<T>): Promise<T> => upstream.run(task, busy(url));
+// What is kept is counted by the characters of the answers: a few large records don't fill the memory.
+const cache = new LruCache<{ answer: unknown; chars: number }>(config.cacheEntries, config.cacheTtlMs, config.cacheChars);
 
 interface FetchJsonOptions {
   method?: 'GET' | 'POST';
@@ -64,17 +66,34 @@ export async function fetchJson<T>(url: string, options: FetchJsonOptions & Fetc
   const key = `${method} ${url} ${options.body ?? ''}`;
   let keep = !options.noCache;
   const load = async () => {
-    const answer = await upstream.run(() => doFetch<T>(url, method, options));
-    if (options.check?.(answer) === false) keep = false;
-    return answer;
+    const read = await upstream.run(() => doFetch<T>(url, method, options), busy(url));
+    if (options.check?.(read.answer) === false) keep = false;
+    return read;
   };
-  if (options.noCache) return load();
-  const answer = (await cache.getOrCompute(key, load)) as T;
+  if (options.noCache) return (await load()).answer;
+  const { answer } = await cache.getOrCompute(key, load, (read) => read.chars);
   if (!keep) cache.delete(key);
-  return answer;
+  return answer as T;
 }
 
-async function doFetch<T>(url: string, method: string, options: FetchJsonOptions): Promise<T> {
+// What the search server says about a search it could not run, in a line: not its whole answer.
+function reasonOf(detail: string): string {
+  try {
+    const error = (JSON.parse(detail) as { error?: { root_cause?: Array<{ reason?: string }>; reason?: string } | string }).error;
+    const reason = typeof error === 'string' ? error : (error?.root_cause?.[0]?.reason ?? error?.reason);
+    return reason ? `: ${reason.slice(0, 300)}` : '';
+  } catch {
+    return /^\s*</.test(detail) ? '' : detail ? `: ${detail.slice(0, 200)}` : '';
+  }
+}
+
+// Answers that were too large to read, by their request: not downloaded again to find that out.
+const tooLarge = new LruCache<number>(200, config.cacheTtlMs);
+
+async function doFetch<T>(url: string, method: string, options: FetchJsonOptions): Promise<{ answer: T; chars: number }> {
+  const key = `${method} ${url} ${options.body ?? ''}`;
+  const known = tooLarge.get(key);
+  if (known !== undefined) throw new UpstreamError(`Response from ${url} is too large (${known} characters)`, 413, url);
   const headers: Record<string, string> = {
     // Must be exactly this: thesaurus URIs only redirect to JSON-LD for this value, any other
     // Accept header (even one that includes it with a weight) lands on the Skosmos HTML page.
@@ -100,8 +119,13 @@ async function doFetch<T>(url: string, method: string, options: FetchJsonOptions
   }
 
   if (!response.ok) {
-    const detail = (await response.text().catch(() => '')).slice(0, 500);
-    throw new UpstreamError(`${response.status} ${response.statusText} from ${url}${detail ? `: ${detail}` : ''}`, response.status, url);
+    const detail = await response.text().catch(() => '');
+    // The object store behind the persistent identifiers answers 403 for what it does not have.
+    if (url.startsWith(config.dataBase) && (response.status === 403 || response.status === 404)) {
+      throw new UpstreamError(`Nothing at ${url}: the Globalise data has no record, scan or inventory with this id. Check the id (search_reference_data and search_documents give ids)`, 404, url);
+    }
+    const what = response.status === 400 ? 'The search could not be run as it is written (check a regular expression or wildcard in it)' : `${response.status} ${response.statusText}`.trim();
+    throw new UpstreamError(`${what}, from ${new URL(url).host}${reasonOf(detail)}`, response.status, url);
   }
 
   const maxBytes = options.maxBytes ?? config.maxRecordBytes;
@@ -112,10 +136,11 @@ async function doFetch<T>(url: string, method: string, options: FetchJsonOptions
   }
   const text = await response.text();
   if (text.length > maxBytes) {
+    tooLarge.set(key, text.length);
     throw new UpstreamError(`Response from ${url} is too large (${text.length} characters)`, 413, url);
   }
   try {
-    return JSON.parse(text) as T;
+    return { answer: JSON.parse(text) as T, chars: text.length };
   } catch {
     throw new UpstreamError(`Expected JSON from ${url} but got: ${text.slice(0, 120)}`, 502, url);
   }

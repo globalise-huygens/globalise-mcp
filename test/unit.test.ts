@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseAnnotated, plainText, renderFragment, summariseEntities } from '../src/globalise/annotatedText.ts';
-import { documentContainsScan, documentScanIds, esId, localId, parseId, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
-import { periodClause, yearSpan } from '../src/globalise/records.ts';
+import { documentContainsScan, documentScanIds, esId, localId, parseId, scanRef, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
+import { namePatternClause, periodClause, yearSpan } from '../src/globalise/records.ts';
 import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts';
 import { anyToken, compile, linkedQuery, lookupKey, nothingResolved, type Resolved } from '../src/globalise/compile.ts';
 import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, type Node } from '../src/globalise/query.ts';
@@ -14,6 +14,9 @@ import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
 import { locateInText, locateQuote } from '../src/globalise/scan.ts';
 import { RateLimiter } from '../src/util/rateLimit.ts';
+import { LruCache } from '../src/util/cache.ts';
+import { Semaphore } from '../src/util/semaphore.ts';
+import { clientOf, createMcpFetchHandler } from '../src/fetchHandler.ts';
 import { CAVEATS, provenance } from '../src/tools/common.ts';
 import { portalSearch, queryMarkdown } from '../src/globalise/portalSearch.ts';
 
@@ -363,9 +366,10 @@ describe('query language', () => {
     expect(searched).toBeGreaterThan(300);
     expect(Date.now() - started).toBeLessThan(5000);
     // Long and deep input: read in a time that grows with its length.
-    expect(() => parse('('.repeat(2000))).toThrow(/50 deep at most/);
-    expect(() => parse('NOT '.repeat(300) + 'a')).toThrow(/50 deep at most/);
-    expect(parse(`${'('.repeat(40)}paard${')'.repeat(40)}`).tree).toEqual({ type: 'term', value: 'paard' });
+    expect(() => parse('('.repeat(2000))).toThrow(/20 deep at most/);
+    expect(() => parse('NOT '.repeat(300) + 'a')).toThrow(/20 deep at most/);
+    expect(() => parse('*a* '.repeat(31))).toThrow(/30 words with a wildcard/);
+    expect(parse(`${'('.repeat(20)}paard${')'.repeat(20)}`).tree).toEqual({ type: 'term', value: 'paard' });
     expect(parse('a OR '.repeat(300) + 'a').tree).toMatchObject({ type: 'or' });
     expect(parse('a '.repeat(1000)).tree).toMatchObject({ type: 'and' });
   });
@@ -413,14 +417,87 @@ describe('mention counting', () => {
   });
 });
 
-describe('RateLimiter', () => {
-  it('allows a burst, then asks to wait', () => {
+describe('a public server without a login', () => {
+  it('allows a burst, then asks to wait; every tool call of a request counts', () => {
     const limiter = new RateLimiter(2, 60_000);
     expect(limiter.take('a', 0)).toBe(0);
     expect(limiter.take('a', 0)).toBe(0);
     expect(limiter.take('a', 0)).toBeGreaterThan(0);
     expect(limiter.take('b', 0)).toBe(0);
     expect(limiter.take('a', 30_000)).toBe(0);
+    const calls = new RateLimiter(10, 60_000);
+    expect(calls.take('a', 0, 8)).toBe(0);
+    expect(calls.take('a', 0, 8)).toBeGreaterThan(0);
+    expect(calls.take('a', 0, 2)).toBe(0);
+    // More than a whole bucket is never allowed, and asks to wait for a full one at most.
+    expect(calls.take('c', 0, 100)).toBe(60_000);
+  });
+
+  it('takes the client from the address that the trusted proxy added, not from what the client sent', () => {
+    expect(clientOf('1.1.1.1', undefined, 1)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6, 1.1.1.1', undefined, 1)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6, 1.1.1.1, 10.0.0.2', undefined, 2)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6', '2.2.2.2', 0)).toBe('2.2.2.2');
+    expect(clientOf(null, '2.2.2.2', 1)).toBe('2.2.2.2');
+    expect(clientOf(null, undefined, 1)).toBe('unknown');
+  });
+
+  it('answers the requests of the protocol, and refuses what is too large or no JSON', async () => {
+    const handle = createMcpFetchHandler({ requestsPerMinute: 3 });
+    const post = (body: string, headers: Record<string, string> = {}) =>
+      handle(new Request('http://localhost/mcp', { method: 'POST', body, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-forwarded-for': '9.9.9.9', ...headers } }));
+    const list = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const listed = await post(list);
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).result.tools.map((tool: { name: string }) => tool.name)).toContain('search_documents');
+    expect((await post('{')).status).toBe(400);
+    expect((await post('x'.repeat(1_000_001))).status).toBe(413);
+    expect((await handle(new Request('http://localhost/mcp'))).status).toBe(405);
+    expect((await handle(new Request('http://localhost/healthz'))).status).toBe(200);
+    // Five tool calls in one request are five calls: more than this client has left.
+    const call = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'globalise_about', arguments: {} } };
+    const many = await post(JSON.stringify([1, 2, 3, 4, 5].map((id) => ({ ...call, id }))), { 'x-forwarded-for': '8.8.8.8' });
+    expect(many.status).toBe(429);
+    expect(many.headers.get('retry-after')).toBeTruthy();
+    expect((await post(JSON.stringify({ ...call, id: 1 }), { 'x-forwarded-for': '8.8.8.8' })).status).toBe(200);
+  });
+
+  it('takes an id of letters, digits and _ . + - only: nothing else becomes part of an address', () => {
+    for (const id of ['place:../../x', 'place:GLOB_1/../x', 'person:Person_1;x=1', 'inventory:1968/../x', 'NL-HaNA_1.04.02_../x_0001', 'place:a b', 'ship:%2e%2e', 'thesaurus:x\\y']) expect(parseId(id), id).toBeNull();
+    expect(scanRef('NL-HaNA_1.04.02_../../x_0001')).toBeNull();
+    expect(parseId('https://id.globalise.nl/hdl:20.500.14722/place:GLOB2_937#x')?.id).toBe('GLOB2_937');
+    expect(parseId('concept:5b2cb1a2-fb88-4958-b94b-d4c66b536cc8')?.kind).toBe('thesaurus');
+    expect(parseId('NL-HaNA_1.04.02_11008B_0003')?.kind).toBe('scan');
+  });
+
+  it('searches a name with wildcards as values, not as a query string', () => {
+    expect(JSON.stringify(namePatternClause('Pieter Bo* OR _exists_:id', ['title']))).toBe(
+      '{"bool":{"must":[{"match":{"title":{"query":"Pieter"}}},{"wildcard":{"title":{"value":"bo*","case_insensitive":true}}},{"match":{"title":{"query":"OR"}}},{"match":{"title":{"query":"_exists_:id"}}}]}}',
+    );
+  });
+
+  it('keeps answers to a budget of size, and no answer larger than the budget', async () => {
+    const cache = new LruCache<string>(10, 60_000, 10);
+    const sizeOf = (value: string) => value.length;
+    await cache.getOrCompute('a', async () => 'aaaa', sizeOf);
+    await cache.getOrCompute('b', async () => 'bbbb', sizeOf);
+    await cache.getOrCompute('c', async () => 'cccc', sizeOf);
+    expect([cache.get('a'), cache.get('b'), cache.get('c')]).toEqual([undefined, 'bbbb', 'cccc']);
+    await cache.getOrCompute('large', async () => 'x'.repeat(11), sizeOf);
+    expect(cache.get('large')).toBeUndefined();
+    expect(cache.get('c')).toBe('cccc');
+    await expect(cache.getOrCompute('fails', async () => Promise.reject(new Error('no')))).rejects.toThrow('no');
+    expect(cache.get('fails')).toBeUndefined();
+  });
+
+  it('lets a request wait for its turn, but not for ever', async () => {
+    const semaphore = new Semaphore(1, 20);
+    let release = () => {};
+    const first = semaphore.run(() => new Promise<string>((resolve) => (release = () => resolve('first'))));
+    await expect(semaphore.run(async () => 'second', () => new Error('busy'))).rejects.toThrow('busy');
+    release();
+    expect(await first).toBe('first');
+    expect(await semaphore.run(async () => 'third')).toBe('third');
   });
 });
 
