@@ -109,7 +109,7 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
       ? null
       : `no classes, events or linked persons: ${JSON.stringify(r.documents)?.slice(0, 200)}`)],
   ['analyze_distribution', { query: 'event:aanval', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:aanval' })],
-  ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: 'peper OR peeper year:1700-1710' })],
+  ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
   ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }],
   ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }, documentsLink({ text: 'slaven', notInLink: /region/ })],
   ['explore_places', { region: { within: 'Kerala' }, limit: 5 }],

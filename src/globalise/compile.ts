@@ -1,7 +1,8 @@
-// A query tree as an Elasticsearch query on the documents index. Follows
-// packages/search/src/indices/documents/compileQuery.server.ts of globalise-research-portal-experimental,
-// so that a query finds here what it finds on globalise.nl/search (without the spelling variants
-// that the portal adds to plain words).
+// A query tree as an Elasticsearch query on the documents index. A port of
+// packages/search/src/indices/documents/compileQuery.server.ts of globalise-research-portal-experimental
+// (with indices/queryParts.ts and indices/pills.ts): the same tree gives the same query, so that a
+// search finds here what its link finds on globalise.nl/search. `pnpm parity` compares the two.
+// Spelling variants are no part of the compiler here: they are written into the tree (variants.ts).
 //
 // The text and its annotations are one field: an annotation is a token at the position of each of
 // its words (documentFields.ts). So "inside a mention", "near" and NOT IN are `intervals` queries
@@ -29,7 +30,7 @@ import {
   type RecordLink,
 } from './documentFields.ts';
 import type { EntityKind } from './ids.ts';
-import type { Node, Text } from './query.ts';
+import { prefixOf, type Node, type Text } from './query.ts';
 
 export type Query = Record<string, unknown>;
 type Interval = Record<string, unknown>;
@@ -68,7 +69,7 @@ export function oneOf(queries: Query[]): Query {
   return queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } };
 }
 
-export const tokenTerm = (token: string): Query => ({ term: { [TEXT_FIELD]: token } });
+export const tokenTerm = (token: string): Query => ({ term: { [TEXT_FIELD]: { value: token } } });
 
 // The highlighter joins the values of one `terms` query into one term, which the index refuses
 // above 32,766 bytes: the search finds its documents and their snippets fail.
@@ -87,7 +88,7 @@ export function anyToken(tokens: readonly string[]): Query {
     parts.at(-1)!.push(token);
     size += bytes;
   }
-  return oneOf(parts.map((part) => (part.length === 1 ? tokenTerm(part[0]) : { terms: { [TEXT_FIELD]: part } })));
+  return oneOf(parts.map((part) => ({ terms: { [TEXT_FIELD]: part } })));
 }
 
 /** What has dates that overlap the years. */
@@ -131,9 +132,21 @@ const inside = (clause: Interval, container: Interval): Interval => ({ all_of: {
 const outside = (clause: Interval, container: Interval): Interval => ({ all_of: { intervals: [clause], filter: { not_overlapping: container } } });
 const classTokens = (classes: readonly EntityClass[]): Interval => anyOf(classes.map(classToken).map(token));
 
-const isValue = (node: Node): node is Value => ['term', 'phrase', 'wildcard', 'fuzzy', 'regex', 'entity'].includes(node.type);
+// The value of a field when it is a single word, phrase, wildcard or picked record. A word with
+// a `~` and a regular expression are no value: the parser refuses them where a value is looked up.
+const isValue = (node: Node): node is Value => ['term', 'phrase', 'wildcard', 'entity'].includes(node.type);
 const textOf = (value: Value): string => (value.type === 'entity' ? value.label : value.value);
 const patternOf = (value: Value): string | undefined => (value.type === 'wildcard' ? value.value : undefined);
+
+/** A word with a wildcard in a text field: the start of a word (`slav*`) as a prefix, anything else as a pattern. */
+function wildcardQuery(field: string, pattern: string): Query {
+  const prefix = prefixOf(pattern);
+  return prefix !== null ? { prefix: { [field]: { value: lower(prefix) } } } : { wildcard: { [field]: { value: lower(pattern) } } };
+}
+function wildcardInterval(pattern: string): Interval {
+  const prefix = prefixOf(pattern);
+  return prefix !== null ? { prefix: { prefix: lower(prefix) } } : { wildcard: { pattern: lower(pattern) } };
+}
 
 /** A field over the parts of its value: `settlement:(Ternate OR Ambon)` is either settlement. */
 function distribute(clause: Node, toQuery: (value: Value) => Query): Query {
@@ -177,19 +190,20 @@ class Compiler {
         return { bool: { must_not: [this.query(node.clause, field)] } };
       // As a phrase: the index splits a word at a hyphen or another sign (gouverneur-generaal).
       case 'term':
-        return { match_phrase: { [field]: node.value } };
+        return { match_phrase: { [field]: { query: node.value } } };
       case 'phrase':
         return { match_phrase: { [field]: { query: node.value, ...(node.slop !== undefined ? { slop: node.slop } : {}) } } };
       case 'wildcard':
-        return { wildcard: { [field]: { value: lower(node.value) } } };
+        return wildcardQuery(field, node.value);
       case 'fuzzy':
         return { fuzzy: { [field]: { value: lower(node.value), ...(node.distance !== undefined ? { fuzziness: node.distance } : {}) } } };
       case 'regex':
         return { regexp: { [field]: { value: lowerPattern(node.value) } } };
+      // A field between the brackets of title:( … ) or translation:( … ) is refused by the parser.
       case 'field':
-        return this.fieldQuery(node.field, node.clause);
+        return field === TEXT_FIELD ? this.fieldQuery(node.field, node.clause) : NO_MATCH;
       case 'entity':
-        return this.valueQuery(node.field, node);
+        return this.pickedQuery(node);
       case 'any':
         return this.anyQuery(node.field);
       case 'year':
@@ -209,7 +223,7 @@ class Compiler {
       case 'phrase':
         return phrase(node.value, node.slop);
       case 'wildcard':
-        return { wildcard: { pattern: lower(node.value) } };
+        return wildcardInterval(node.value);
       case 'fuzzy':
         return { fuzzy: { term: lower(node.value), fuzziness: node.distance ?? 'AUTO' } };
       case 'regex':
@@ -227,7 +241,7 @@ class Compiler {
       case 'field':
         return this.fieldInterval(node.field, node.clause);
       case 'entity':
-        return this.valueInterval(node.field, node);
+        return this.pickedInterval(node);
       case 'any':
         return anyOf(anyTokens(fieldOf(node.field).search).map(token));
       case 'not-in':
@@ -255,84 +269,85 @@ class Compiler {
         const parts = clause.clauses.filter(hasWords);
         return parts.length ? { bool: { must: parts.map((part) => this.fieldQuery(name, part)) } } : NO_MATCH;
       }
+      case 'link':
+        return { intervals: { [TEXT_FIELD]: this.fieldInterval(name, clause) } };
+      case 'concept':
+        return distribute(clause, (value) => this.conceptQuery(name, search, value));
+      case 'event':
+        return distribute(clause, (value) => oneOf(eventTokens(value).map(tokenTerm)));
       case 'text':
         return this.query(clause, search.field);
+      case 'keyword':
+        return distribute(clause, (value) => keywordQuery(search, value));
       case 'translation':
         return this.query(clause, TRANSLATION_FIELD);
+      // Not in the portal: any place of a region. As one `terms` query: a region has up to thousands of places.
+      case 'region':
+        return distribute(clause, (value) => anyToken(this.regionTokens(name, value)));
+      // `year:` is a node of its own.
       case 'years':
         return NO_MATCH;
-      default:
-        return distribute(clause, (value) => this.valueQuery(name, value));
     }
   }
 
-  /** One value of a field: documents with it. */
-  private valueQuery(name: string, value: Value): Query {
-    const { search } = fieldOf(name);
+  /** A picked record or concept: documents with it. */
+  private pickedQuery(record: Entity): Query {
+    const { search } = fieldOf(record.field);
     switch (search.by) {
-      case 'mention': {
-        if (value.type !== 'entity') return { intervals: { [TEXT_FIELD]: this.mentionInterval(value, search.classes) } };
-        const link = this.recordToken(search, value);
-        if (!link) return NO_MATCH;
-        return search.linkedInClasses ? { intervals: { [TEXT_FIELD]: inside(token(link), classTokens(search.classes)) } } : tokenTerm(link);
-      }
-      case 'link':
-      case 'region':
-        return anyToken(this.linkTokens(name, search, value));
-      case 'concept': {
-        const { ids, withNarrower } = this.resolved.concepts.get(lookupKey(name, value)) ?? { ids: [], withNarrower: [] };
-        const asWords = wordsInside(search, value);
-        return oneOf([
-          ...(search.paths ?? []).flatMap((path) => ids.map((id) => ({ match_phrase: { [path]: id } }))),
-          ...(search.inText && withNarrower.length ? [anyToken(withNarrower.map(conceptToken))] : []),
-          ...(asWords ? [{ intervals: { [TEXT_FIELD]: asWords } }] : []),
-        ]);
-      }
-      case 'event': {
-        const found = findEventToken(textOf(value));
-        return found ? tokenTerm(found.token) : NO_MATCH;
-      }
+      case 'concept':
+        return this.conceptQuery(record.field, search, record);
+      // By its id where the index has one, as a part of the archive has; else by its label.
       case 'keyword':
-        return keywordQuery(search, value);
+        return search.picked ? { term: { [search.picked]: record.id } } : keywordQuery(search, record);
       case 'text':
-        return { match_phrase: { [search.field]: textOf(value) } };
+        return { match_phrase: { [search.field]: { query: record.label } } };
       case 'translation':
-        return { match_phrase: { [TRANSLATION_FIELD]: textOf(value) } };
+        return { match_phrase: { [TRANSLATION_FIELD]: { query: record.label } } };
       case 'years':
         return NO_MATCH;
+      case 'event':
+        return this.fieldQuery(record.field, record);
+      case 'region':
+        return anyToken(this.regionTokens(record.field, record));
+      default:
+        return { intervals: { [TEXT_FIELD]: this.pickedInterval(record) } };
     }
   }
 
   private fieldInterval(name: string, clause: Node): Interval {
     const { search } = fieldOf(name);
-    if (search.by === 'mention') return this.mentionInterval(clause, search.classes, name);
-    return anyOf(values(clause).map((value) => this.valueInterval(name, value)));
-  }
-
-  /** One value of a field: where the text has it. */
-  private valueInterval(name: string, value: Value): Interval {
-    const { search } = fieldOf(name);
     switch (search.by) {
-      case 'mention': {
-        if (value.type !== 'entity') return this.mentionInterval(value, search.classes);
-        const link = this.recordToken(search, value);
-        if (!link) return NOWHERE;
-        return search.linkedInClasses ? inside(token(link), classTokens(search.classes)) : token(link);
-      }
+      case 'mention':
+        return clause.type === 'entity' ? recordInterval(search, clause) : this.mentionInterval(clause, search.classes);
       case 'link':
+        return anyOf(values(clause).flatMap((value) => this.linkedRecords(name, search, value)));
+      case 'concept':
+        return anyOf(values(clause).map((value) => this.conceptInterval(name, search, value)));
+      case 'event':
+        return anyOf(values(clause).flatMap(eventTokens).map(token));
       case 'region':
-        return anyOf(this.linkTokens(name, search, value).map(token));
-      case 'concept': {
-        const concepts = search.inText ? (this.resolved.concepts.get(lookupKey(name, value))?.withNarrower ?? []) : [];
-        const asWords = wordsInside(search, value);
-        return anyOf([...concepts.map(conceptToken).map(token), ...(asWords ? [asWords] : [])]);
-      }
-      case 'event': {
-        const found = findEventToken(textOf(value));
-        return found ? token(found.token) : NOWHERE;
-      }
+        return anyOf(values(clause).flatMap((value) => this.regionTokens(name, value)).map(token));
+      // The other fields are not in the text: the parser refuses them inside ( … )~N and next to NOT IN.
       default:
         return NOWHERE;
+    }
+  }
+
+  /** A picked record or concept: where the text has it. */
+  private pickedInterval(record: Entity): Interval {
+    const { search } = fieldOf(record.field);
+    switch (search.by) {
+      case 'mention':
+        return recordInterval(search, record);
+      case 'link':
+        return anyOf(this.linkedRecords(record.field, search, record));
+      case 'concept':
+        return this.conceptInterval(record.field, search, record);
+      case 'event':
+      case 'region':
+        return this.fieldInterval(record.field, record);
+      default:
+        return phrase(record.label);
     }
   }
 
@@ -342,9 +357,9 @@ class Compiler {
    * untagged *van* before a place. Words that all have to be found are each tagged, wherever
    * they are.
    */
-  private mentionInterval(clause: Node, classes: readonly EntityClass[], name?: string): Interval {
+  private mentionInterval(clause: Node, classes: readonly EntityClass[]): Interval {
     const tagged = (words: Interval) => inside(words, classTokens(classes));
-    const each = (parts: Node[]) => parts.filter(hasWords).map((part) => this.mentionInterval(part, classes, name));
+    const each = (parts: Node[]) => parts.filter(hasWords).map((part) => this.mentionInterval(part, classes));
     switch (clause.type) {
       case 'term':
       case 'phrase': {
@@ -355,31 +370,50 @@ class Compiler {
         return words.length === 1 ? words[0] : { all_of: { intervals: words, max_gaps: slop ?? 0, ordered: slop === undefined } };
       }
       case 'or':
-        return anyOf(each(clause.clauses));
+        return anyOf(clause.clauses.map((part) => this.mentionInterval(part, classes)));
       case 'and':
         return { all_of: { intervals: each(clause.clauses), ordered: false } };
       case 'proximity':
         return { all_of: { intervals: each(clause.clauses), max_gaps: clause.distance, ordered: false } };
-      // A picked record between the brackets of a field.
+      // A picked record between the brackets of its field.
       case 'entity':
-        return this.valueInterval(name ?? clause.field, clause);
+        return this.pickedInterval(clause);
       // A word with a wildcard or a `~`: one word.
       default:
         return tagged(this.interval(clause));
     }
   }
 
-  // The token of a picked record: the words that the index links to it, whatever they are tagged as.
-  private recordToken(search: Extract<FieldSearch, { by: 'mention' }>, record: Entity): string | null {
-    return search.link && isOwnRecord(record.id) ? linkToken(search.link, localIdOf(record.id)) : null;
+  // Where the text is linked to the records of a field without a class of its own: to the picked
+  // record, or to each of the records with the name that is written (lookup.ts).
+  private linkedRecords(name: string, { link }: Extract<FieldSearch, { by: 'link' }>, value: Value): Interval[] {
+    if (value.type === 'entity') return isOwnRecord(value.id) ? [token(linkToken(link, localIdOf(value.id)))] : [];
+    return (this.resolved.records.get(lookupKey(name, value)) ?? []).map((id) => token(linkToken(link, id)));
   }
 
-  // The tokens of the records of a value: the picked record, each record with the typed name
-  // (polities), or each place of a region.
-  private linkTokens(name: string, search: Extract<FieldSearch, { by: 'link' | 'region' }>, value: Value): string[] {
-    if (search.by === 'region') return (this.resolved.regions.get(lookupKey(name, value)) ?? []).map((id) => linkToken('place', id));
-    if (value.type === 'entity') return isOwnRecord(value.id) ? [linkToken(search.link, localIdOf(value.id))] : [];
-    return (this.resolved.records.get(lookupKey(name, value)) ?? []).map((id) => linkToken(search.link, id));
+  // The tokens of the places of a region (lookup.ts).
+  private regionTokens(name: string, value: Value): string[] {
+    return (this.resolved.regions.get(lookupKey(name, value)) ?? []).map((id) => linkToken('place', id));
+  }
+
+  // Documents with the concept or a narrower one: by the paths of concept ids of the document, by
+  // the concepts that the words of the text are linked to, and for a value that is written by its
+  // words inside a mention of the classes of the field.
+  private conceptQuery(name: string, search: Extract<FieldSearch, { by: 'concept' }>, value: Value): Query {
+    const { ids, withNarrower } = this.resolved.concepts.get(lookupKey(name, value)) ?? { ids: [], withNarrower: [] };
+    const asWords = wordsInside(search, value);
+    return oneOf([
+      ...(search.paths ?? []).flatMap((path) => ids.map((id) => ({ match_phrase: { [path]: id } }))),
+      ...(search.inText && withNarrower.length ? [anyToken(withNarrower.map(conceptToken))] : []),
+      ...(asWords ? [{ intervals: { [TEXT_FIELD]: asWords } }] : []),
+    ]);
+  }
+
+  // Where the text mentions the concept or a narrower one.
+  private conceptInterval(name: string, search: Extract<FieldSearch, { by: 'concept' }>, value: Value): Interval {
+    const concepts = search.inText ? (this.resolved.concepts.get(lookupKey(name, value))?.withNarrower ?? []) : [];
+    const asWords = wordsInside(search, value);
+    return anyOf([...concepts.map(conceptToken).map(token), ...(asWords ? [asWords] : [])]);
   }
 
   // `ship:*`: any mention of the kind of the field, or any document with a value in the field.
@@ -404,6 +438,24 @@ class Compiler {
         return oneOf(anyTokens(search).map(tokenTerm));
     }
   }
+}
+
+/**
+ * A picked record: the words that the index links to it, whatever they are tagged as. Not the
+ * spellings of its record: a name as words is a search of its own (`person:"…"`). A field for one
+ * class of mentions (`origin:`) keeps to the links on that class. What is no record of ours (a
+ * place outside the gazetteer) is linked nowhere.
+ */
+function recordInterval({ classes, link, linkedInClasses }: Extract<FieldSearch, { by: 'mention' }>, record: Entity): Interval {
+  if (!link || !isOwnRecord(record.id)) return NOWHERE;
+  const linked = token(linkToken(link, localIdOf(record.id)));
+  return linkedInClasses ? inside(linked, classTokens(classes)) : linked;
+}
+
+// The token of the event class or category that a value names; none for another value.
+function eventTokens(value: Value): string[] {
+  const found = findEventToken(textOf(value));
+  return found ? [found.token] : [];
 }
 
 // A typed value as words inside a mention of the classes of a concept field: a mention that is

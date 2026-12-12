@@ -65,13 +65,25 @@ export async function resolveConcept(value: string): Promise<{ id: string; label
 const MAX_CONCEPTS = 1000;
 const MAX_RECORDS = 300;
 
-/** Concepts at or below any of these, on any way through the thesaurus. */
+/** Concepts at or below any of these, at any level of a way through the thesaurus. */
 const atOrBelow = (ids: readonly string[]) => ({ bool: { should: ids.map((id) => ({ match_phrase: { conceptPath: esId('thesaurus', id) } })), minimum_should_match: 1 } });
 
-/** The given concepts with every concept below them. */
+/** Concepts at or below one of the concepts at the top of what a field is about: the ways that start there (as the portal filters them). */
+const belowRoots = (roots: readonly string[]) => ({ terms: { 'conceptPath.tree': roots.map((root) => esId('thesaurus', root)) } });
+
+// As many concepts as one answer of the search server has. The thesaurus has some 9,300.
+const MAX_BELOW = 10_000;
+
+/**
+ * The given concepts with every concept below them. The portal names only those of them that a
+ * text is tagged with, which it counts once an hour; here all of them are named, which finds the
+ * same: a concept that no text is tagged with matches nothing.
+ */
 export async function conceptsWithBelow(ids: string[]): Promise<string[]> {
   if (!ids.length) return [];
-  const data = await esSearch('concepts', { size: 10_000, _source: false, query: atOrBelow(ids) });
+  const data = await esSearch('concepts', { size: MAX_BELOW, track_total_hits: true, _source: false, query: atOrBelow(ids) });
+  // A part of the concepts would be a search for a part of the group, without a word about it.
+  if (data.hits.total.value > data.hits.hits.length) throw new Error(`This concept has ${data.hits.total.value} concepts below it; a search names ${MAX_BELOW} at most. Search a narrower concept (browse_concepts shows what is below it).`);
   return [...new Set([...ids, ...data.hits.hits.map((hit) => localId(hit._id))])];
 }
 
@@ -90,7 +102,7 @@ async function conceptsLabelled(text: string, isPattern: boolean, roots?: readon
     size: MAX_CONCEPTS,
     track_total_hits: true,
     _source: ['title', 'label'],
-    query: roots ? { bool: { must: [named], filter: [atOrBelow(roots)] } } : named,
+    query: roots ? { bool: { must: [named], filter: [belowRoots(roots)] } } : named,
   });
   if (data.hits.total.value > MAX_CONCEPTS) throw tooMany(text, data.hits.total.value, MAX_CONCEPTS);
   const concepts = data.hits.hits.map((hit) => ({ id: localId(hit._id), label: displayName('concepts', hit._source, localId(hit._id)), names: allNames('concepts', hit._source).map((name) => name.toLowerCase()) }));

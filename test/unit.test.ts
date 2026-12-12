@@ -202,7 +202,7 @@ describe('query language', () => {
 
   it('searches what is no field as text, and says so', () => {
     expect(parse('Comp:s')).toEqual({ tree: { type: 'term', value: 'Comp:s' }, notes: ['“Comp:” is not a field; searched as text.'] });
-    expect(es('Comp:s')).toBe('{"match_phrase":{"annotatedText":"Comp:s"}}');
+    expect(es('Comp:s')).toBe('{"match_phrase":{"annotatedText":{"query":"Comp:s"}}}');
     expect(parse('annotation:Payment').notes[0]).toMatch(/not a field/);
   });
 
@@ -224,15 +224,18 @@ describe('query language', () => {
 
   it('writes a tree as the query it was read from', () => {
     for (const query of [
-      'paard OR ezel zadel', 'a AND b OR c', 'NOT (a b)', '(paard OR paerd zadel)~5', 'person:(jan pietersz)', 'settlement:(Ternate OR Ambon)',
-      'translation:((pepper cloves)~5) place:Batavia', 'batavia NOT IN place:*', 'year:1680-1690', '"wilde paarden"~1', 'Comp\\:s',
+      '(paard OR ezel) zadel', '(a b) OR c', 'NOT (a b)', '(paard OR paerd zadel)~5', 'person:(jan pietersz)', 'settlement:(Ternate OR Ambon)',
+      'translation:((pepper cloves)~5) place:Batavia', 'translation:pepper', 'batavia NOT IN place:*', 'year:1680-1690', '"wilde paarden"~1', 'Comp\\:s',
+      'slav*', '*javaans*', 'p\\*ard*', '/paa?rd\\/x/', 'paerd~1', 'paerd~', '\\AND \\IN',
       '(@{person|person%3APerson_26454|Hendrick%20Swaardecroon} event:Arriving)~10',
     ]) {
       expect(toQuery(tree(query))).toBe(query);
       expect(tree(toQuery(tree(query)))).toEqual(tree(query));
     }
-    expect(toQuery(tree('(paard OR ezel) zadel'))).toBe('paard OR ezel zadel');
-    expect(toQuery(tree('(a b) OR c'))).toBe('a AND b OR c');
+    // As the portal writes it: brackets around an OR between other terms, and around an AND inside an OR.
+    expect(toQuery(tree('paard OR ezel zadel'))).toBe('(paard OR ezel) zadel');
+    expect(toQuery(tree('a AND b OR c'))).toBe('(a b) OR c');
+    expect(toQuery(tree('translation:(pepper)'))).toBe('translation:pepper');
   });
 
   it('searches a name inside a mention of its class, word by word', () => {
@@ -248,15 +251,17 @@ describe('query language', () => {
 
   it('searches a picked record by the words that are linked to it', () => {
     const picked = (field: string, id: string): Node => ({ type: 'entity', field, id, label: 'x' });
-    expect(JSON.stringify(compile(picked('place', 'place:GLOB2_894')))).toBe('{"term":{"annotatedText":"place:GLOB2_894"}}');
-    expect(JSON.stringify(compile(picked('person', 'person:Person_26454')))).toBe('{"term":{"annotatedText":"person:Person_26454"}}');
-    expect(JSON.stringify(compile(picked('organisation', 'group:ORG_1')))).toBe('{"term":{"annotatedText":"group:ORG_1"}}');
-    expect(JSON.stringify(compile(picked('polity', 'polity:Polity_96')))).toBe('{"term":{"annotatedText":"polity:Polity_96"}}');
+    const linked = (token: string) => `{"intervals":{"annotatedText":{"match":{"query":"${token}","analyzer":"keyword"}}}}`;
+    expect(JSON.stringify(compile(picked('place', 'place:GLOB2_894')))).toBe(linked('place:GLOB2_894'));
+    expect(JSON.stringify(compile(picked('person', 'person:Person_26454')))).toBe(linked('person:Person_26454'));
+    expect(JSON.stringify(compile(picked('ship', 'ship:gzm_ship0511')))).toBe(linked('ship:gzm_ship0511'));
+    expect(JSON.stringify(compile(picked('organisation', 'group:ORG_1')))).toBe(linked('group:ORG_1'));
+    expect(JSON.stringify(compile(picked('polity', 'polity:Polity_96')))).toBe(linked('polity:Polity_96'));
     // A word that is derived from a place: the link on that class only.
     expect(JSON.stringify(compile(picked('origin', 'place:GLOB_828')))).toContain('"filter":{"overlapping":{"match":{"query":"nerClass:loc_adj"');
     // A place that is no record of ours is linked nowhere.
-    expect(JSON.stringify(compile(picked('place', 'http://sws.geonames.org/2673730/')))).toBe('{"match_none":{}}');
-    expect(linkedQuery('ship', 'gzm_ship0511')).toEqual({ term: { annotatedText: 'ship:gzm_ship0511' } });
+    expect(JSON.stringify(compile(picked('place', 'http://sws.geonames.org/2673730/')))).toBe(linked('ner:'));
+    expect(linkedQuery('ship', 'gzm_ship0511')).toEqual({ term: { annotatedText: { value: 'ship:gzm_ship0511' } } });
     expect(linkedQuery('conversion', 'CU_1')).toBeNull();
   });
 
@@ -268,13 +273,13 @@ describe('query language', () => {
     expect(profession).toContain('{"terms":{"annotatedText":["thesaurus:A","thesaurus:B"]}}');
     expect(profession).toContain('"filter":{"overlapping":{"match":{"query":"nerClass:prf"');
     expect(es('doctype:letter', resolved)).toBe('{"match_phrase":{"documentTypeIdPaths":"L"}}');
-    expect(es('profession:*')).toBe('{"term":{"annotatedText":"nerClass:prf"}}');
+    expect(es('profession:*')).toBe('{"term":{"annotatedText":{"value":"nerClass:prf"}}}');
     expect(es('commodity:*')).toContain('nerClass:cmty_qual');
   });
 
   it('searches events, proximity and NOT IN as tokens and intervals', () => {
-    expect(es('event:aankomst')).toBe('{"term":{"annotatedText":"events:Arriving"}}');
-    expect(es('event:"Movement & transport"')).toBe('{"term":{"annotatedText":"eventClass:thesaurus:1259f09e-5379-4629-beb1-0cc94fb413de"}}');
+    expect(es('event:aankomst')).toBe('{"term":{"annotatedText":{"value":"events:Arriving"}}}');
+    expect(es('event:"Movement & transport"')).toBe('{"term":{"annotatedText":{"value":"eventClass:thesaurus:1259f09e-5379-4629-beb1-0cc94fb413de"}}}');
     expect(es('(place:batavia event:Arriving)~5')).toContain('"max_gaps":5,"ordered":false');
     expect(es('batavia NOT IN place')).toBe(
       '{"intervals":{"annotatedText":{"all_of":{"intervals":[{"match":{"query":"batavia","max_gaps":0,"ordered":true}}],"filter":{"not_overlapping":{"match":{"query":"nerClass:loc_name","analyzer":"keyword"}}}}}}}',
@@ -286,7 +291,7 @@ describe('query language', () => {
     expect(es('language:French')).toBe('{"term":{"language":{"value":"fra","case_insensitive":true}}}');
     expect(es('inventory:1053')).toBe('{"term":{"inventoryNumber":{"value":"1053","case_insensitive":true}}}');
     expect(es('archive:"kamer zeeland"')).toContain('"value":"*kamer zeeland*"');
-    expect(es('title:missive')).toBe('{"match_phrase":{"title":"missive"}}');
+    expect(es('title:missive')).toBe('{"match_phrase":{"title":{"query":"missive"}}}');
     const years = es('year:1700-1710');
     expect(years).toContain('"dateBegin":{"lte":"1710-12-31"}');
     expect(years).toContain('"dateEnd":{"gte":"1700-01-01"}');
@@ -297,7 +302,7 @@ describe('query language', () => {
     const query = 'nagelen translation:((pepper cloves)~5 OR nutmeg) place:batavia';
     expect(searchesTranslation(tree(query))).toBe(true);
     expect(es(query)).toContain('{"intervals":{"translation":{"all_of":{"intervals":[{"match":{"query":"pepper"');
-    expect(es(query)).toContain('{"match_phrase":{"translation":"nutmeg"}}');
+    expect(es(query)).toContain('{"match_phrase":{"translation":{"query":"nutmeg"}}}');
     expect(es('translation:*')).toBe('{"bool":{"must_not":[{"bool":{"must_not":[{"wildcard":{"translation":{"value":"*"}}}]}}]}}');
     expect(leaves(tree(query)).map((leaf) => [leaf.field, leaf.inTranslation])).toEqual([[null, false], ['translation', true], ['translation', true], ['translation', true], ['place', false]]);
   });
@@ -325,11 +330,44 @@ describe('query language', () => {
     expect(expandableWords(query)).toEqual(['paard', 'zadel', 'peper', 'muil']);
     const variants = new Map([['paard', ['paerd', 'peerd']], ['peper', ['peeper']]]);
     expect(toQuery(withVariants(query, variants))).toBe(
-      'paard OR "paerd" OR "peerd" (zadel Peper OR "peeper")~5 "ezel" person:jan slav* 1680 batavia NOT IN place:* translation:(horse) NOT muil',
+      '(paard OR "paerd" OR "peerd") (zadel Peper OR "peeper")~5 "ezel" person:jan slav* 1680 batavia NOT IN place:* translation:horse NOT muil',
     );
     expect(JSON.stringify(compile(withVariants(tree('paard')!, variants)))).toBe(
-      '{"bool":{"should":[{"match_phrase":{"annotatedText":"paard"}},{"match_phrase":{"annotatedText":{"query":"paerd"}}},{"match_phrase":{"annotatedText":{"query":"peerd"}}}],"minimum_should_match":1}}',
+      '{"bool":{"should":[{"match_phrase":{"annotatedText":{"query":"paard"}}},{"match_phrase":{"annotatedText":{"query":"paerd"}}},{"match_phrase":{"annotatedText":{"query":"peerd"}}}],"minimum_should_match":1}}',
     );
+  });
+
+  it('reads random input without hanging: refused with a sentence, or written back as the same tree', () => {
+    const pieces = ['paard', 'Batavia', '1680', 'a-b', 'or', 'IN', 'AND', 'OR', 'NOT', 'NOT IN', 'slav*', '*', 'person:', 'event:', 'event:Arriving', 'title:', 'year:', 'year:1700', 'translation:', 'polity:', 'within:', 'foo:', 'Comp:s',
+      '(', ')', '"', '"wilde paarden"', '/', '/pa+rd/', '~', '~2', '~1001', '^2', '^', ',', '-', '+', '@', '\\', ':', '[', '{', '@{place|place%3AGLOB2_894|Batavia}', '@{foo|x|Bar}', 'near(', 'type:place', ' ', ' ', ' '];
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const started = Date.now();
+    let searched = 0;
+    for (let i = 0; i < 3000; i += 1) {
+      const query = Array.from({ length: 1 + Math.floor(random() * 8) }, () => pieces[Math.floor(random() * pieces.length)]).join(random() < 0.5 ? '' : ' ');
+      let read: Node | null;
+      try {
+        read = parse(query).tree;
+      } catch (error) {
+        expect(error, query).toBeInstanceOf(Error);
+        expect((error as Error).message, query).toMatch(/^[^]*[.…)]$/);
+        expect((error as Error).message, query).not.toMatch(/undefined|\[object|Cannot read/);
+        continue;
+      }
+      if (!read) continue;
+      searched += 1;
+      expect(parse(toQuery(read)).tree, `${query} → ${toQuery(read)}`).toEqual(read);
+      expect(() => compile(read), query).not.toThrow();
+    }
+    expect(searched).toBeGreaterThan(300);
+    expect(Date.now() - started).toBeLessThan(5000);
+    // Long and deep input: read in a time that grows with its length.
+    expect(() => parse('('.repeat(2000))).toThrow(/50 deep at most/);
+    expect(() => parse('NOT '.repeat(300) + 'a')).toThrow(/50 deep at most/);
+    expect(parse(`${'('.repeat(40)}paard${')'.repeat(40)}`).tree).toEqual({ type: 'term', value: 'paard' });
+    expect(parse('a OR '.repeat(300) + 'a').tree).toMatchObject({ type: 'or' });
+    expect(parse('a '.repeat(1000)).tree).toMatchObject({ type: 'and' });
   });
 
   it('knows whether a search marks something in the transcription', () => {
@@ -550,11 +588,11 @@ describe('search on globalise.nl', () => {
   });
 
   it('is the query as it was searched, with the years and the tab', () => {
-    expect(portalSearch({ tree: tree('a b OR c NOT (d e)') }).query).toBe('a b OR c NOT (d e)');
-    expect(portalSearch({ tree: tree('peper OR peeper'), yearFrom: 1680, yearTo: 1690 }).query).toBe('peper OR peeper year:1680-1690');
-    // Alternatives need no brackets: a space binds looser than OR.
+    expect(portalSearch({ tree: tree('a b OR c NOT (d e)') }).query).toBe('a (b OR c) NOT (d e)');
+    expect(portalSearch({ tree: tree('peper OR peeper'), yearFrom: 1680, yearTo: 1690 }).query).toBe('(peper OR peeper) year:1680-1690');
+    // Alternatives are written between brackets, as the portal writes an OR between other terms.
     const link = portalSearch({ tree: tree('zout'), pills: [[carpenter, { ...carpenter, label: 'carpenter' }]], tab: 'persons', text: 'Pieter Both' });
-    expect(link.query).toMatch(/^zout @\{profession\|[^}]*\} OR @\{profession\|[^}]*\} Pieter Both$/);
+    expect(link.query).toMatch(/^zout \(@\{profession\|[^}]*\} OR @\{profession\|[^}]*\}\) Pieter Both$/);
     expect(link.url).toContain('&tab=persons');
   });
 

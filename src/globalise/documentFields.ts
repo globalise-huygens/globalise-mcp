@@ -176,8 +176,9 @@ export type FieldSearch =
   // The words of the value in a text field of the document.
   | { by: 'text'; field: string }
   // The value as a field has it, any case; `contains`: as a part of it; `separator`: the field
-  // joins several values; `language`: written by its English name or its code.
-  | { by: 'keyword'; field: string; match: 'exact' | 'contains'; separator?: string; language?: true }
+  // joins several values; `language`: written by its English name or its code; `picked`: the
+  // field that has the id of a picked value (a part of the archive, from a filter of the portal).
+  | { by: 'keyword'; field: string; match: 'exact' | 'contains'; separator?: string; language?: true; picked?: string }
   | { by: 'years' }
   // The words of the value in the English translation, which has no annotations.
   | { by: 'translation' }
@@ -228,7 +229,7 @@ export const FIELDS: readonly FieldDefinition[] = [
   { name: 'title', label: 'Title', search: { by: 'text', field: 'title' } },
   { name: 'year', label: 'Year', search: { by: 'years' } },
   { name: 'doctype', aliases: ['documenttype'], label: 'Document type', icon: '🏷️', search: { by: 'concept', paths: ['documentTypeIdPaths'], roots: ROOTS.documents } },
-  { name: 'archive', label: 'Archive', search: { by: 'keyword', field: 'archiveDescription', match: 'contains' } },
+  { name: 'archive', label: 'Archive', search: { by: 'keyword', field: 'archiveDescription', match: 'contains', picked: 'eadIdPaths.tree' } },
   { name: 'inventory', aliases: ['inventoryNumber'], label: 'Inventory', search: { by: 'keyword', field: 'inventoryNumber', match: 'exact' } },
   { name: 'settlement', label: 'Settlement', search: { by: 'keyword', field: 'settlement', match: 'exact', separator: SETTLEMENT_SEPARATOR } },
   { name: 'language', label: 'Language', search: { by: 'keyword', field: 'language', match: 'exact', language: true } },
