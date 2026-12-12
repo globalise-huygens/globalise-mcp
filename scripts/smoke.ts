@@ -1,9 +1,15 @@
 // End-to-end check against the live Globalise services: connects an MCP client to the server
-// in-process, calls every tool once and checks parts of the answers (search links, translations).
-// Run with: pnpm smoke. SMOKE_LINKS=<file> writes every search link it saw to that file, one per line.
+// in-process, calls every tool and checks parts of the answers. Then:
+//   - one record, one number: a record or concept by its id has the same number of documents in
+//     search_documents, get_record, search_reference_data and browse_concepts;
+//   - the links: one of every kind of link to the portal that the answers have is opened, and for
+//     the page of a record the record behind it is asked for (the portal answers 200 for any id);
+//   - the size of the answers, with the largest.
+// Run with: pnpm smoke. SMOKE_LINKS=<file> writes every link it opened to that file, one per line.
 import { writeFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { config } from '../src/config.ts';
 import { createServer } from '../src/server.ts';
 
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -11,13 +17,44 @@ await createServer().connect(serverTransport);
 const client = new Client({ name: 'smoke', version: '0' });
 await client.connect(clientTransport);
 
-const tools = await client.listTools();
-console.log('tools:', tools.tools.map((t) => t.name).join(', '));
+const toolNames = (await client.listTools()).tools.map((t) => t.name);
+console.log('tools:', toolNames.join(', '));
 
 type Check = (result: any) => string | null;
 
+// Every link to the portal in the answers, by its kind.
+const PORTAL = `${config.portalBase}/`;
+const RECORD_KINDS = ['place', 'person', 'ship', 'group', 'polity', 'thesaurus', 'conversion'];
+const linksByKind = new Map<string, Set<string>>();
+function kindOfLink(link: string): string {
+  const url = new URL(link);
+  if (url.pathname === '/search') return `search: ${url.searchParams.get('tab') ?? 'documents'}`;
+  const record = /^\/hdl:20\.500\.14722\/([a-z]+):([^/]+)(?:\/([0-9A-Za-z]+)(-[0-9A-Za-z]+)?)?$/.exec(decodeURIComponent(url.pathname));
+  if (!record) return `other: ${url.pathname}`;
+  if (record[1] !== 'inventory') return `record: ${record[1]}`;
+  if (!record[3]) return 'viewer: inventory';
+  const what = record[4] ? 'document' : 'scan';
+  return `viewer: ${what}${url.searchParams.has('annotation') ? ' with an annotation' : url.searchParams.has('view') ? ' with its translation' : url.searchParams.has('snippet') ? ' at a hit' : ''}`;
+}
+function collectLinks(value: unknown): void {
+  if (typeof value === 'string') {
+    for (const [link] of value.matchAll(/https:\/\/globalise\.nl\/[^\s"'<>\\)\]]*/g)) {
+      // An address with <kind>:<id> in a note is a pattern, not a link.
+      if (!link.startsWith(PORTAL) || /[/:]$/.test(link)) continue;
+      const kind = kindOfLink(link);
+      linksByKind.set(kind, (linksByKind.get(kind) ?? new Set()).add(link));
+    }
+  } else if (Array.isArray(value)) value.forEach(collectLinks);
+  else if (value && typeof value === 'object') Object.values(value).forEach(collectLinks);
+}
+// The kinds that the calls below must give at least one link of.
+const EXPECTED_KINDS = [
+  'search: documents', 'search: persons', 'search: places', 'search: ships', 'search: concepts',
+  'viewer: inventory', 'viewer: scan', 'viewer: scan with an annotation', 'viewer: scan with its translation', 'viewer: document', 'viewer: document at a hit',
+  ...RECORD_KINDS.map((kind) => `record: ${kind}`),
+];
+
 // Checks of the search link that every search tool returns (search_on_globalise_nl).
-const links = new Set<string>();
 function portalLink(link: any, expect: { pills?: string[]; tab?: string; text?: string; notInLink?: RegExp } = {}): string | null {
   if (!link || typeof link.url !== 'string') return 'no search_on_globalise_nl';
   const url = new URL(link.url);
@@ -28,7 +65,6 @@ function portalLink(link: any, expect: { pills?: string[]; tab?: string; text?: 
   if (expect.tab && url.searchParams.get('tab') !== expect.tab) return `tab is ${url.searchParams.get('tab')}, not ${expect.tab}`;
   if (expect.text && !link.query.includes(expect.text)) return `query has no ${expect.text}: ${link.query}`;
   if (expect.notInLink && !(link.not_in_link ?? []).some((n: string) => expect.notInLink!.test(n))) return `not_in_link does not mention ${expect.notInLink}`;
-  links.add(link.url);
   return null;
 }
 const documentsLink = (expect?: Parameters<typeof portalLink>[1]): Check => (r) => portalLink(r.search_on_globalise_nl, expect);
@@ -38,14 +74,43 @@ function translation(t: any): string | null {
   if (t.available !== true) return `translation not available: ${JSON.stringify(t)}`;
   if (!t.made_by || !/machine translation/i.test(t.note ?? '')) return 'translation without made_by or warning';
   if (!String(t.viewer_url ?? '').endsWith('?view=translation')) return `translation viewer_url: ${t.viewer_url}`;
-  links.add(t.viewer_url);
   return null;
 }
 
+/** A call that must be refused, with a message that says what to do. */
+const refused = (message: RegExp): Check => Object.assign((() => null) as Check, { refused: message });
+const has = (...paths: string[]): Check => (r) => {
+  for (const path of paths) {
+    const value = path.split('.').reduce((at: any, key) => at?.[key], r);
+    if (value === undefined || value === null || (Array.isArray(value) && !value.length)) return `no ${path}`;
+  }
+  return null;
+};
+
 const calls: Array<[string, Record<string, unknown>, Check?]> = [
-  ['globalise_about', { topic: 'data_model' }],
-  ['search_reference_data', { query: 'Amsterdam', kinds: ['places'], limit: 3 }],
-  ['search_reference_data', { query: 'koopman', kinds: ['concepts', 'persons'], limit: 3 }],
+  ['globalise_about', { topic: 'data_model' }, (r) => (/PORTAL LINKS/.test(r.text) && /nerClass|per_name/.test(r.text) ? null : 'no data model')],
+  ['globalise_about', { topic: 'query_syntax' }, (r) => (/event:Arriving/.test(r.text) && /Being at a place/.test(r.text) && !/annotation:|role:/.test(r.text) ? null : 'the query syntax is not that of the server')],
+  ['search_reference_data', { query: 'Amsterdam', kinds: ['places'], limit: 3 }, (r) => (r.results?.places?.[0]?.id === 'GLOB2_937' && r.results.places[0].documents_with_a_linked_mention > 0 ? null : `Amsterdam is not the first place: ${JSON.stringify(r.results?.places?.[0])?.slice(0, 200)}`)],
+  ['search_reference_data', { query: 'koopman', kinds: ['concepts', 'persons'], limit: 3 }, has('results.concepts', 'results.persons', 'search_on_globalise_nl.concepts.url')],
+  // What can't be searched is refused with what to write; an id that does not exist is no record.
+  ['search_documents', { query: 'near(paard, zadel, 5)' }, refused(/\(paard zadel\)~5/)],
+  ['search_documents', { query: 'type:place' }, refused(/place:\*/)],
+  ['search_documents', { query: '(paard zadel' }, refused(/bracket is not closed/)],
+  ['search_documents', { query: 'event:Payment' }, refused(/not an event class/)],
+  ['search_documents', { query: 'person:Person_999999999' }, refused(/no record with the id Person_999999999.*search_reference_data/)],
+  ['search_documents', { entities: ['Batavia'] }, refused(/Not a place, person, ship.*search_reference_data/)],
+  ['get_record', { id: 'Person_999999999' }, refused(/no record, scan or inventory with this id/)],
+  ['get_record', { id: 'place:../../x' }, refused(/Unrecognised Globalise id/)],
+  ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_9990-9999' }, refused(/not in the documents index/)],
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_9999' }, refused(/no record, scan or inventory with this id/)],
+  ['count_mentions', { year_from: 1700, year_to: 1701 }, refused(/Nothing in this search occurs in the text/)],
+  ['explore_places', { place: 'Atlantis' }, refused(/No place named/)],
+  // A note for what is read in another way than it is written.
+  ['search_documents', { query: 'paard or ezel -zadel', page_size: 1, places_per_document: 0, snippets_per_document: 0 }, (r) =>
+    ((r.query_interpretation ?? []).some((q: any) => /“or” is searched as a word/.test(q.method)) && (r.query_interpretation ?? []).some((q: any) => /The - before “zadel” is ignored/.test(q.method)) ? null : `no note for or and -: ${JSON.stringify(r.query_interpretation)}`)],
+  // A document that is found by its metadata has no snippet of a match.
+  ['search_documents', { settlement: 'Jambi', year_from: 1680, year_to: 1700, page_size: 1, places_per_document: 0 }, (r) =>
+    (r.results?.[0]?.document_start && !r.results[0].snippets.length && r.document_start_note ? null : `no document_start: ${JSON.stringify(r.results?.[0])?.slice(0, 200)}`)],
   ['search_documents', { query: '(place:GLOB2_937 timmerman)~10', page_size: 2, snippets_per_document: 2 }, documentsLink({ pills: ['@{place|place%3AGLOB2_937|'], text: 'timmerman)~10' })],
   // A typed label stays as it is typed; an id is the record itself, as a pill of the portal.
   ['search_documents', { query: '(amsterdam apeldoorn)~5 profession:scheepstimmerman', page_size: 1 }, (r) =>
@@ -84,8 +149,6 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     const person = records.find((x: any) => x.kind === 'person');
     if (!concept?.definition || !/^https:\/\/globalise\.nl\/hdl:20\.500\.14722\/thesaurus:/.test(concept.object_card_url ?? '')) return `no definition or page of the concept: ${JSON.stringify(concept)?.slice(0, 300)}`;
     if (!person?.years || !person.object_card_url) return `no context of the person: ${JSON.stringify(person)?.slice(0, 300)}`;
-    links.add(concept.object_card_url);
-    links.add(person.object_card_url);
     return r.spelling_variants === undefined ? null : 'spelling_variants for a query without plain words';
   }],
   ['search_reference_data', { query: 'koopman', kinds: ['concepts'], limit: 2, count_mentions: false }, (r) => (r.results?.concepts?.some((c: any) => c.definition && c.object_card_url) ? null : 'no definition of a concept')],
@@ -100,7 +163,11 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['search_documents', { query: 'compagnie', language: 'French', settlement: 'Jambi', page_size: 1, count_mentions: false }, documentsLink({ text: 'language:French' })],
   ['search_documents', { query: 'profession:"military occupations" batavia', page_size: 1, snippets_per_document: 1 }, (r) =>
     (r.query_interpretation ?? []).some((q: any) => /with the \d+ concept\(s\) below/.test(q.method ?? '')) ? null : 'profession not expanded to narrower concepts'],
-  ['count_mentions', { entities: ['GLOB_479'], year_from: 1700, year_to: 1705, top_documents: 2 }],
+  ['count_mentions', { entities: ['GLOB_479'], year_from: 1700, year_to: 1705, top_documents: 2 }, (r) =>
+    (r.mentions?.total > 0 || r.mentions?.estimate > 0) && r.by_query_term?.[0]?.term === 'place:GLOB_479' && r.by_query_term[0].label && /one thing/.test(r.what_counts) ? null : `no mentions of the Cape: ${JSON.stringify(r.mentions)} ${JSON.stringify(r.by_query_term?.[0])}`],
+  // A region as place of writing is the settlements in it, and the link has them.
+  ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, region_applies_to: 'place_of_writing', page_size: 1, places_per_document: 0, snippets_per_document: 0 }, (r) =>
+    (r.search_on_globalise_nl?.query === 'peper settlement:Batavia' && !r.search_on_globalise_nl.not_in_link ? portalLink(r.search_on_globalise_nl) : `the link is not the settlements of the region: ${r.search_on_globalise_nl?.query}`)],
   ['analyze_distribution', { query: 'slaven', dimensions: ['settlement', 'language'], top: 5 }, (r) =>
     (r.distributions?.language?.[0]?.label === 'Dutch' ? null : `first language is not Dutch: ${JSON.stringify(r.distributions?.language?.[0])}`)],
   ['map_documents', { query: 'peper', points: 'places_of_writing' }, (r) => (r.places?.length > 5 && r.places[0].settlement ? null : 'no places of writing on the map')],
@@ -110,67 +177,153 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
       : `no classes, events or linked persons: ${JSON.stringify(r.documents)?.slice(0, 200)}`)],
   ['analyze_distribution', { query: 'event:aanval', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:aanval' })],
   ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
-  ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }],
+  ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }, has('place.object_card_url', 'relations.part_of', 'relations.overlaps', 'how_to_search.including_contained_places', 'place_data_explanation')],
   ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }, documentsLink({ text: 'slaven', notInLink: /region/ })],
-  ['explore_places', { region: { within: 'Kerala' }, limit: 5 }],
-  ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, year_from: 1700, year_to: 1710, page_size: 2 }],
+  ['explore_places', { region: { within: 'Kerala' }, limit: 5 }, (r) => (r.region?.places_linked_in_text > 0 && r.region.documents_mentioning_any > 0 && r.region.places?.length === 5 ? null : `no places in Kerala: ${JSON.stringify(r.region)?.slice(0, 200)}`)],
+  ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, year_from: 1700, year_to: 1710, page_size: 2 }, (r) =>
+    documentsLink({ text: 'peper year:1700-1710', notInLink: /region/ })(r) ?? (r.place_search_explanation?.taken_into_account?.length && r.results?.[0]?.places?.some((p: any) => p.searched) ? null : 'no explanation of the region, or no place of it in the first document')],
   ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }, (r) => (r.search_on_globalise_nl?.query === 'peper' ? portalLink(r.search_on_globalise_nl, { notInLink: /within:Kerala/ }) : `query is not peper: ${r.search_on_globalise_nl?.query}`)],
-  ['analyze_distribution', { query: 'peper', region: { bbox: { south: -9, west: 105, north: -5, east: 115 } }, dimensions: ['place'], top: 5 }],
-  ['get_record', { id: 'GLOB2_937' }],
-  ['get_record', { id: 'Person_100901' }],
-  ['get_record', { id: 'e0c5801f-60f4-4a54-bd3b-9f40a8f78e3e' }],
-  ['get_record', { id: 'gzm_ship0511', property: 'moved_by', limit: 2 }],
-  ['get_record', { id: 'inventory:1968' }],
-  ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }],
-  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', quote: 'Specificatie van alle soodanige dranken', image: 'quote' }],
+  ['analyze_distribution', { query: 'peper', region: { bbox: { south: -9, west: 105, north: -5, east: 115 } }, dimensions: ['place'], top: 5 }, (r) =>
+    (r.distributions?.place?.length === 5 && r.distributions.place[0].corpus_count >= r.distributions.place[0].count ? null : `no places in the box: ${JSON.stringify(r.distributions?.place?.[0])}`)],
+  ['analyze_distribution', { query: 'slaven', dimensions: ['year', 'archive_series'], year_from: 1700, year_to: 1705, top: 3, archive_depth: 5 }, has('distributions.year', 'distributions.archive_series')],
+  ['get_record', { id: 'GLOB2_937' }, has('object_card_url', 'place_context.coordinates', 'corpus_usage.documents_with_a_linked_mention')],
+  ['get_record', { id: 'Person_100901' }, has('object_card_url', 'names', 'index_view')],
+  ['get_record', { id: 'e0c5801f-60f4-4a54-bd3b-9f40a8f78e3e' }, has('object_card_url', 'concept.prefLabels', 'corpus_usage.what_is_counted')],
+  ['get_record', { id: 'gzm_ship0511' }, has('object_card_url', 'index_view')],
+  ['get_record', { id: 'gzm_ship0511', property: 'moved_by', limit: 2 }, has('items', 'total_items')],
+  ['get_record', { id: 'ORG_1' }, has('object_card_url', 'corpus_usage.documents_with_a_linked_mention')],
+  ['get_record', { id: 'Polity_96' }, has('object_card_url')],
+  ['get_record', { id: 'inventory:1968' }, has('viewer_url', 'documents', 'scans')],
+  ['get_record', { id: 'NL-HaNA_1.04.02_1968_0347-0350' }, has('viewer_url', 'json_ld')],
+  ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }, (r) =>
+    (r.located_quote?.in_document_text?.found && r.located_quote.matches?.[0]?.scan_id === 'NL-HaNA_1.04.02_1968_0347' && r.tagged_entities?.totals?.places >= r.tagged_entities.places.length && r.text?.content
+      ? null
+      : `the quote is not found on its scan, or no totals: ${JSON.stringify(r.located_quote)?.slice(0, 300)}`)],
+  ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', text_format: 'inline', offset: 200, max_chars: 500 }, (r) => (r.text?.format === 'inline' && r.text.offset === 200 && /\]\{/.test(r.text.content) ? null : 'no inline tags')],
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', quote: 'Specificatie van alle soodanige dranken', image: 'quote' }, (r) =>
+    (r.quote_location?.found && r.quote_location.matched_words === 5 && r.image?.quote_crop && r.annotations?.length && r.annotations.some((a: any) => a.viewer_url) && r.navigation?.next_scan === 'NL-HaNA_1.04.02_1968_0348'
+      ? null
+      : `the quote is not on the page, or no annotations: ${JSON.stringify(r.quote_location)}`)],
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', text: 'both', image: 'page', image_width: 300, translation: false }, has('text_normalized', 'text_diplomatic', 'viewer_url')],
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_2462_1575', text: 'none', annotations: false }, (r) => translation(r.translation)],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_2462_1574-1604', text_format: 'none', translation: 'pages', max_chars: 1500, translation_from_scan: 3 }, (r) =>
     translation(r.translation) ??
     (r.translation.pages?.[0]?.position_in_document !== 3 ? `first translated page is not scan 3: ${JSON.stringify(r.translation.pages?.[0])}` : null) ??
     (r.translation.has_more !== true ? 'no has_more for a long document' : null)],
-  ['browse_concepts', { concept: 'steward', limit: 5 }],
-  ['browse_concepts', {}],
+  ['browse_concepts', { concept: 'steward', limit: 5 }, has('concept.object_card_url', 'concept.definition', 'concept.paths_from_top_concept', 'concept.usage.documents.documents_with_a_linked_mention', 'narrower')],
+  ['browse_concepts', {}, (r) => (r.vocabularies?.length > 5 && r.vocabularies[0].concepts > 0 ? null : 'no vocabularies')],
+  ['browse_concepts', { concept: 'commodities', offset: 2, limit: 3 }, (r) => (r.narrower?.length === 3 && r.offset === 2 && r.narrower_total > 3 ? null : `no page of narrower concepts: ${r.narrower?.length} of ${r.narrower_total}`)],
   ['analyze_persons', { group_by: 'occupation', under: 'steward', cross_with: 'decade', top: 5 }, (r) => portalLink(r.search_on_globalise_nl, { tab: 'persons', pills: ['@{profession|thesaurus%3A'] })],
-  ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }],
-  ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }],
+  ['analyze_persons', { group_by: 'place', under: 'Maluku', year_from: 1700, year_to: 1750, top: 5 }, (r) => (r.persons_matching > 0 && r.groups?.length && r.sample_persons?.[0]?.object_card_url ? null : `no persons in Maluku: ${r.persons_matching}`)],
+  ['analyze_persons', { group_by: 'status', occupation: ['soldaat'], name: 'Jan*', cross_with: 'decade', cross_top: 2, sample: 1, top: 3 }, has('groups', 'resolved', 'search_on_globalise_nl.url', 'sample_persons')],
+  ['analyze_persons', { group_by: 'decade', place: ['GLOB2_894'], status: ['Contractant'], top: 3, sample: 0 }, (r) => (r.persons_matching >= 0 && r.resolved?.length === 2 ? null : 'no place or status resolved')],
+  ['search_reference_data', { query: 'Hila', kinds: ['places'], limit: 3 }, has('results.places', 'place_data_explanation')],
+  ['search_reference_data', { query: 'Mataram', kinds: ['polities', 'organisations', 'conversions'], limit: 2 }, has('results.polities')],
+  ['search_reference_data', { kinds: ['persons'], occupation: 'soldaat', status: 'Contractant', classification: 'soldaat', year_from: 1700, year_to: 1701, limit: 2, count_mentions: false }, has('results.persons', 'resolved')],
   ['search_reference_data', { kinds: ['ships'], place: 'Batavia', year_from: 1700, year_to: 1710, limit: 3, count_mentions: false }, (r) =>
     portalLink(r.search_on_globalise_nl?.ships, { tab: 'ships', pills: ['@{place|place%3AGLOB2_894|'], text: 'year:1700-1710' })],
   ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }, (r) => portalLink(r.search_on_globalise_nl?.persons, { tab: 'persons', text: 'Pieter Both' })],
-  ['get_record', { id: 'CU_Uijt_1065' }],
-  ['corpus_statistics', {}],
+  ['get_record', { id: 'CU_Uijt_1065' }, has('object_card_url', 'index_view')],
+  ['map_documents', { query: 'slaven', year_from: 1700, year_to: 1710, max_places: 10 }, (r) => (r.places?.length === 10 && r.places[0].lat !== undefined && r.matching_documents >= r.documents_mentioning_a_mapped_place ? null : 'no places on the map')],
+  ['corpus_statistics', {}, (r) => (r.corpus?.documents > 300_000 && r.reference_records?.persons > 0 && r.documents?.with_linked_place?.percent_of_documents > 90 && r.not_available_yet?.length ? null : `no figures: ${JSON.stringify(r.corpus)}`)],
+  ['corpus_statistics', { estimate_mentions: true, sample_size: 50 }, has('mentions.linked_places.mentions_estimate', 'mentions.method')],
 ];
 
 let failures = 0;
+const sizes: Array<{ call: string; chars: number }> = [];
 for (const [name, args, check] of calls) {
   const started = Date.now();
   const result = await client.callTool({ name, arguments: args });
   const content = result.content as Array<{ type: string; text?: string; data?: string }>;
   const text = content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
   const images = content.filter((c) => c.type === 'image').length;
+  const mustBeRefused = (check as { refused?: RegExp } | undefined)?.refused;
   let problem: string | null = null;
-  if (!result.isError && check) {
+  if (mustBeRefused) problem = !result.isError ? 'not refused' : mustBeRefused.test(text) ? null : `refused, but not with ${mustBeRefused}: ${text}`;
+  else if (!result.isError) {
+    const first = content.find((c) => c.type === 'text')?.text ?? '{}';
     try {
-      problem = check(JSON.parse(content.find((c) => c.type === 'text')?.text ?? '{}'));
+      // The documentation is text; every other answer is JSON.
+      const answer = name === 'globalise_about' ? { text: first } : JSON.parse(first);
+      collectLinks(answer);
+      if (check) problem = check(answer);
     } catch (error) {
       problem = `check failed: ${error instanceof Error ? error.message : error}`;
     }
   }
-  if (result.isError || problem) failures += 1;
-  console.log(`\n=== ${name} ${JSON.stringify(args)} — ${Date.now() - started} ms${result.isError ? ' — ERROR' : ''}${problem ? ` — CHECK FAILED: ${problem}` : check ? ' — checked' : ''}${images ? ` — ${images} image(s)` : ''}`);
+  if ((result.isError && !mustBeRefused) || problem) failures += 1;
+  sizes.push({ call: `${name} ${JSON.stringify(args)}`, chars: text.length });
+  console.log(`\n=== ${name} ${JSON.stringify(args)} — ${Date.now() - started} ms — ${text.length} chars${result.isError ? (mustBeRefused ? ' — refused' : ' — ERROR') : ''}${problem ? ` — CHECK FAILED: ${problem}` : check ? ' — checked' : ''}${images ? ` — ${images} image(s)` : ''}`);
   console.log(text.slice(0, Number(process.env.SMOKE_CHARS ?? 1500)));
 }
 
-await client.close();
-if (process.env.SMOKE_LINKS) writeFileSync(process.env.SMOKE_LINKS, [...links].join('\n') + '\n');
-
-console.log(`\n${calls.length - failures}/${calls.length} calls succeeded${calls.some((c) => c[2]) ? ` (${calls.filter((c) => c[2]).length} with checks)` : ''}`);
-
-// Every link collected above is a page of the portal: it must exist there.
-const missing: string[] = [];
-for (const link of links) {
-  const status = await fetch(link, { headers: { 'user-agent': 'globalise-mcp smoke test' } }).then((r) => r.status, () => 0);
-  if (status < 200 || status >= 400) missing.push(`${status} ${link}`);
+// One record, one number: what a search for an id finds is what the other tools say of the record.
+const answerOf = async (name: string, args: Record<string, unknown>) => {
+  const result = await client.callTool({ name, arguments: args });
+  const text = (result.content as Array<{ type: string; text?: string }>).find((c) => c.type === 'text')?.text ?? '{}';
+  if (result.isError) throw new Error(`${name}: ${text}`);
+  return JSON.parse(text);
+};
+console.log('\n=== one record, one number');
+for (const [id, kind, name] of [['Person_26454', 'persons', 'Swaardecroon'], ['GLOB2_894', 'places', 'Batavia'], ['ORG_1', 'organisations', 'Compagnie'], ['45598da5-1a81-436e-939c-80f064ea0043', 'concepts', 'merchant']] as const) {
+  try {
+    const numbers: Record<string, unknown> = {
+      search_documents: (await answerOf('search_documents', { entities: [id], exact_total: true, page_size: 1, places_per_document: 0, snippets_per_document: 0, count_mentions: false })).total,
+      get_record: (await answerOf('get_record', { id })).corpus_usage?.documents_with_a_linked_mention,
+      search_reference_data: (await answerOf('search_reference_data', { query: name, kinds: [kind], limit: 25 })).results?.[kind]?.find((item: any) => item.id === id)?.documents_with_a_linked_mention,
+      ...(kind === 'concepts' ? { browse_concepts: (await answerOf('browse_concepts', { concept: id, limit: 1 })).concept?.usage?.documents?.documents_with_a_linked_mention } : {}),
+    };
+    const same = new Set(Object.values(numbers)).size === 1 && typeof numbers.search_documents === 'number' && numbers.search_documents > 0;
+    if (!same) failures += 1;
+    console.log(`${same ? 'the same' : 'DIFFERENT'}: ${id} ${JSON.stringify(numbers)}`);
+  } catch (error) {
+    failures += 1;
+    console.log(`FAILED: ${id}: ${error instanceof Error ? error.message : error}`);
+  }
 }
-console.log(`\n${links.size - missing.length}/${links.size} links to the portal open${missing.length ? `; not found:\n${missing.join('\n')}` : ''}`);
+
+await client.close();
+
+const checked = calls.filter((c) => c[2]).length;
+console.log(`\n${calls.length - failures}/${calls.length} calls succeeded (${checked} with checks${checked < calls.length ? `, ${calls.length - checked} WITHOUT` : ''})`);
+const called = new Set(calls.map(([name]) => name));
+const notCalled = toolNames.filter((name) => !called.has(name));
+if (notCalled.length) {
+  failures += 1;
+  console.log(`Tools without a call: ${notCalled.join(', ')}`);
+}
+
+// The size of the answers: what a model has to read.
+sizes.sort((a, b) => b.chars - a.chars);
+console.log(`\nAnswers: ${sizes.reduce((sum, { chars }) => sum + chars, 0)} characters in ${sizes.length} calls; the largest:\n${sizes.slice(0, 5).map(({ call, chars }) => `  ${chars} ${call.slice(0, 140)}`).join('\n')}`);
+
+// One link of every kind (three at most) is opened on the portal. The portal answers 200 for any
+// id, so for the page of a record or scan the data behind it is asked for as well.
+const agent = { 'user-agent': 'globalise-mcp smoke test' };
+const statusOf = (url: string, headers: Record<string, string> = agent) => fetch(url, { headers, redirect: 'follow' }).then((r) => r.status, () => 0);
+const behind = (link: string): string | null => {
+  const path = decodeURIComponent(new URL(link).pathname);
+  const record = /^\/hdl:20\.500\.14722\/([a-z]+):([^/]+)(?:\/([0-9A-Za-z]+))?/.exec(path);
+  if (!record) return null;
+  if (record[1] !== 'inventory') return `${config.dataBase}/${record[1]}:${record[2]}`;
+  return record[3] ? `${config.dataBase}/annotations:transcriptions:NL-HaNA_1.04.02_${record[2]}_${record[3]}` : `${config.dataBase}/inventory:${record[2]}.manifest`;
+};
+const opened: string[] = [];
+const missing: string[] = [];
+for (const kind of EXPECTED_KINDS) if (!linksByKind.has(kind)) missing.push(`no link of the kind "${kind}" in any answer`);
+for (const [kind, found] of [...linksByKind].sort()) {
+  if (kind.startsWith('other')) missing.push(`a link of no known kind: ${[...found][0]}`);
+  for (const link of [...found].slice(0, 3)) {
+    opened.push(link);
+    const status = await statusOf(link);
+    if (status < 200 || status >= 400) missing.push(`${status} ${link}`);
+    const data = behind(link);
+    const dataStatus = data ? await statusOf(data, { ...agent, accept: 'application/ld+json' }) : 200;
+    if (dataStatus < 200 || dataStatus >= 400) missing.push(`${dataStatus} for the data behind ${link} (${data})`);
+  }
+}
+console.log(`\nLinks to the portal: ${[...linksByKind.values()].reduce((sum, found) => sum + found.size, 0)} in the answers, of ${linksByKind.size} kinds:\n${[...linksByKind].sort().map(([kind, found]) => `  ${found.size} ${kind}`).join('\n')}`);
+console.log(`${opened.length - missing.filter((m) => /^\d/.test(m)).length}/${opened.length} opened links are there, with the data behind them${missing.length ? `; problems:\n${missing.join('\n')}` : ''}`);
+if (process.env.SMOKE_LINKS) writeFileSync(process.env.SMOKE_LINKS, [...opened].join('\n') + '\n');
 failures += missing.length;
 process.exit(failures ? 1 : 0);

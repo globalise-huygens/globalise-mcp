@@ -8,7 +8,7 @@ import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, typ
 import { resembles, withNames } from '../src/globalise/lookup.ts';
 import { definitionFields, readDefinitions } from '../src/globalise/concepts.ts';
 import { expandableWords, withVariants } from '../src/globalise/variants.ts';
-import { categoryToken, countParts, EVENT_TYPES, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
+import { categoryToken, countParts, EVENT_TYPES, FIELDS, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
 import { encodeBody } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
@@ -19,6 +19,7 @@ import { Semaphore } from '../src/util/semaphore.ts';
 import { clientOf, createMcpFetchHandler } from '../src/fetchHandler.ts';
 import { CAVEATS, provenance } from '../src/tools/common.ts';
 import { portalSearch, queryMarkdown } from '../src/globalise/portalSearch.ts';
+import { treeOfArgs, type DocumentFilterArgs } from '../src/tools/documentFilters.ts';
 
 describe('ids', () => {
   it('recognises bare ids, prefixed ids and URIs', () => {
@@ -405,6 +406,138 @@ describe('query language', () => {
     expect(marksText(tree('year:1700 settlement:Batavia doctype:letter'))).toBe(false);
     expect(marksText(tree('translation:(pepper)'))).toBe(false);
     expect(marksText(tree('NOT peper'))).toBe(false);
+  });
+});
+
+describe('every field of the query language, compiled', () => {
+  // What the lookups of a search give (lookup.ts), here by hand.
+  const resolved = nothingResolved();
+  const concept = (field: string, value: string, ids: string[], withNarrower = ids) => resolved.concepts.set(lookupKey(field, { type: 'term', value }), { ids, withNarrower });
+  concept('profession', 'koopman', ['K'], ['K', 'K2']);
+  for (const field of ['status', 'identity', 'attribute', 'commodity', 'shiptype', 'document', 'concept']) concept(field, 'x', ['C'], ['C', 'C2']);
+  concept('doctype', 'letter', ['L']);
+  resolved.records.set(lookupKey('polity', { type: 'term', value: 'Mataram' }), ['Polity_6', 'Polity_104']);
+  resolved.regions.set(lookupKey('within', { type: 'term', value: 'Kerala' }), ['GLOB_1', 'GLOB_2']);
+  const es = (query: string) => JSON.stringify(compile(parse(query).tree, resolved));
+  const tagged = (words: string, classes: string) => `{"intervals":{"annotatedText":{"all_of":{"intervals":[${words}],"filter":{"overlapping":${classes}}}}}}`;
+  const word = (text: string) => `{"match":{"query":"${text}","max_gaps":0,"ordered":true}}`;
+  const token = (text: string) => `{"match":{"query":"${text}","analyzer":"keyword"}}`;
+  const anyOf = (...intervals: string[]) => `{"any_of":{"intervals":[${intervals.join(',')}]}}`;
+  const linked = (text: string) => `{"intervals":{"annotatedText":${token(text)}}}`;
+  const either = (...queries: string[]) => `{"bool":{"should":[${queries.join(',')}],"minimum_should_match":1}}`;
+  const pill = (field: string, id: string) => `@{${field}|${encodeURIComponent(id)}|x}`;
+
+  it.each([
+    // Words.
+    ['paard', '{"match_phrase":{"annotatedText":{"query":"paard"}}}'],
+    ['"wilde paarden"~2', '{"match_phrase":{"annotatedText":{"query":"wilde paarden","slop":2}}}'],
+    ['Slav*', '{"prefix":{"annotatedText":{"value":"slav"}}}'],
+    ['*Paard*', '{"wildcard":{"annotatedText":{"value":"*paard*"}}}'],
+    ['p?ard', '{"wildcard":{"annotatedText":{"value":"p?ard"}}}'],
+    ['Paerd~1', '{"fuzzy":{"annotatedText":{"value":"paerd","fuzziness":1}}}'],
+    ['paerd~', '{"fuzzy":{"annotatedText":{"value":"paerd"}}}'],
+    ['/Paa?rd\\S/', '{"regexp":{"annotatedText":{"value":"paa?rd\\\\S"}}}'],
+    ['NOT paard', '{"bool":{"must_not":[{"match_phrase":{"annotatedText":{"query":"paard"}}}]}}'],
+    ['(paard zadel)~5', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${word('paard')},${word('zadel')}],"max_gaps":5,"ordered":false}}}}`],
+    // Names: the words inside a mention of the class of the field.
+    ['person:jan', tagged(word('jan'), token('nerClass:per_name'))],
+    ['place:batavia', tagged(word('batavia'), token('nerClass:loc_name'))],
+    ['origin:javaan', tagged(word('javaan'), token('nerClass:loc_adj'))],
+    ['ship:mijdrecht', tagged(word('mijdrecht'), token('nerClass:ship'))],
+    ['organisation:compagnie', tagged(word('compagnie'), token('nerClass:org'))],
+    ['person:sw?erd*', tagged('{"wildcard":{"pattern":"sw?erd*"}}', token('nerClass:per_name'))],
+    ['place:bata~1', tagged('{"fuzzy":{"term":"bata","fuzziness":1}}', token('nerClass:loc_name'))],
+    // Picked records: the words that are linked to them.
+    [pill('person', 'person:Person_1'), linked('person:Person_1')],
+    [pill('place', 'place:GLOB_1'), linked('place:GLOB_1')],
+    [pill('ship', 'ship:gzm_ship1'), linked('ship:gzm_ship1')],
+    [pill('organisation', 'group:ORG_1'), linked('group:ORG_1')],
+    [pill('polity', 'polity:Polity_6'), linked('polity:Polity_6')],
+    [pill('origin', 'place:GLOB_1'), `{"intervals":{"annotatedText":{"all_of":{"intervals":[${token('place:GLOB_1')}],"filter":{"overlapping":${token('nerClass:loc_adj')}}}}}}`],
+    // A polity by name: every polity with that name, where a word is linked to it.
+    ['polity:Mataram', `{"intervals":{"annotatedText":${anyOf(token('polity:Polity_6'), token('polity:Polity_104'))}}}`],
+    // Concepts: with the concepts below them, and a typed value as a word of the class.
+    ['profession:koopman', either('{"terms":{"annotatedText":["thesaurus:K","thesaurus:K2"]}}', tagged(word('koopman'), token('nerClass:prf')))],
+    ['status:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:status')))],
+    ['identity:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:eth_rel')))],
+    ['attribute:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:per_attr')))],
+    ['shiptype:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:ship_type')))],
+    ['document:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:doc')))],
+    ['commodity:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), anyOf(token('nerClass:cmty_name'), token('nerClass:cmty_qual'))))],
+    ['concept:x', '{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}'],
+    ['profession:koop*', tagged('{"wildcard":{"pattern":"koop*"}}', token('nerClass:prf'))],
+    ['doctype:letter', '{"match_phrase":{"documentTypeIdPaths":"L"}}'],
+    // Events.
+    ['event:Arriving', '{"term":{"annotatedText":{"value":"events:Arriving"}}}'],
+    ['event:(aankomst OR vertrek)', either('{"term":{"annotatedText":{"value":"events:Arriving"}}}', '{"term":{"annotatedText":{"value":"events:Leaving"}}}')],
+    // Any.
+    ['person:*', '{"term":{"annotatedText":{"value":"nerClass:per_name"}}}'],
+    ['commodity:*', either('{"term":{"annotatedText":{"value":"nerClass:cmty_name"}}}', '{"term":{"annotatedText":{"value":"nerClass:cmty_qual"}}}')],
+    ['doctype:*', '{"exists":{"field":"documentTypeIdPaths"}}'],
+    ['title:*', '{"exists":{"field":"title"}}'],
+    ['year:*', '{"exists":{"field":"dateBegin"}}'],
+    ['language:*', '{"bool":{"must":[{"exists":{"field":"language"}}],"must_not":[{"term":{"language":""}}]}}'],
+    // NOT IN.
+    ['batavia NOT IN place:batavia', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${word('batavia')}],"filter":{"not_overlapping":{"all_of":{"intervals":[${word('batavia')}],"filter":{"overlapping":${token('nerClass:loc_name')}}}}}}}}}`],
+    // The document.
+    ['title:(missive OR brief)', either('{"match_phrase":{"title":{"query":"missive"}}}', '{"match_phrase":{"title":{"query":"brief"}}}')],
+    ['year:1680', '{"bool":{"filter":[{"range":{"dateBegin":{"lte":"1680-12-31"}}},{"range":{"dateEnd":{"gte":"1680-01-01"}}}]}}'],
+    ['archive:dam', '{"wildcard":{"archiveDescription":{"value":"*dam*","case_insensitive":true}}}'],
+    [pill('archive', 'a|b'), '{"term":{"eadIdPaths.tree":"a|b"}}'],
+    ['inventory:10*', '{"wildcard":{"inventoryNumber":{"value":"10*","case_insensitive":true}}}'],
+    ['settlement:(Ternate OR Ambon)', either('{"regexp":{"settlement":{"value":"(.*,)?Ternate(,.*)?","case_insensitive":true}}}', '{"regexp":{"settlement":{"value":"(.*,)?Ambon(,.*)?","case_insensitive":true}}}')],
+    ['language:Fren*', either('{"terms":{"language":["fra"]}}', '{"wildcard":{"language":{"value":"Fren*","case_insensitive":true}}}')],
+    ['language:(French NOT Dutch)', '{"bool":{"must":[{"term":{"language":{"value":"fra","case_insensitive":true}}},{"bool":{"must_not":[{"term":{"language":{"value":"nld","case_insensitive":true}}}]}}]}}'],
+    ['translation:pepper*', '{"prefix":{"translation":{"value":"pepper"}}}'],
+    // Not in the portal: a region.
+    ['within:Kerala', '{"terms":{"annotatedText":["place:GLOB_1","place:GLOB_2"]}}'],
+    ['(within:Kerala peper)~3', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${anyOf(token('place:GLOB_1'), token('place:GLOB_2'))},${word('peper')}],"max_gaps":3,"ordered":false}}}}`],
+  ])('%s', (query, compiled) => expect(es(query)).toBe(compiled));
+
+  it('has a line above for every field', () => {
+    // A new field of documentFields.ts gets a line in the table above.
+    expect(FIELDS.map((field) => field.name).sort()).toEqual(
+      ['archive', 'attribute', 'commodity', 'concept', 'doctype', 'document', 'event', 'identity', 'inventory', 'language', 'organisation', 'origin', 'person', 'place', 'polity', 'profession', 'settlement', 'ship', 'shiptype', 'status', 'title', 'translation', 'within', 'year'],
+    );
+  });
+});
+
+describe('every parameter of a search, as a part of the query', () => {
+  const link = (args: DocumentFilterArgs) => toQuery(treeOfArgs(args).tree);
+
+  it('is the field that it is', () => {
+    expect(link({ query: 'peper nagelen' })).toBe('peper nagelen');
+    expect(link({ entities: ['GLOB2_894', 'Person_26454', 'gzm_ship0511', 'ORG_1', 'Polity_96', 'a9c41960-a8b5-4e96-95bb-68f8f22e35ef'] })).toBe(
+      'place:GLOB2_894 person:Person_26454 ship:gzm_ship0511 organisation:ORG_1 polity:Polity_96 concept:a9c41960-a8b5-4e96-95bb-68f8f22e35ef',
+    );
+    expect(link({ entities: ['https://id.globalise.nl/hdl:20.500.14722/place:GLOB2_894'] })).toBe('place:GLOB2_894');
+    expect(link({ settlement: 'Kaap de Goede Hoop' })).toBe('settlement:"Kaap de Goede Hoop"');
+    expect(link({ settlement: 'java*' })).toBe('settlement:java*');
+    expect(link({ language: 'French' })).toBe('language:French');
+    expect(link({ inventory: '1968' })).toBe('inventory:1968');
+    expect(link({ document_type: 'daily journal' })).toBe('doctype:"daily journal"');
+    expect(link({ year_from: 1700, year_to: 1710 })).toBe('year:1700-1710');
+    expect(link({ year_from: 1700 })).toBe('year:1700-1900');
+    expect(link({ year_to: 1650 })).toBe('year:1500-1650');
+    expect(link({ query: 'peper OR nagelen', settlement: 'Ternate', year_from: 1700, year_to: 1700 })).toBe('(peper OR nagelen) settlement:Ternate year:1700');
+    expect(link({})).toBe('');
+  });
+
+  it('compiles as that field', () => {
+    const es = (args: DocumentFilterArgs) => JSON.stringify(compile(treeOfArgs(args).tree));
+    expect(es({ settlement: 'Ternate' })).toBe('{"regexp":{"settlement":{"value":"(.*,)?Ternate(,.*)?","case_insensitive":true}}}');
+    expect(es({ language: 'Latin' })).toBe('{"term":{"language":{"value":"lat","case_insensitive":true}}}');
+    expect(es({ inventory: '1968' })).toBe('{"term":{"inventoryNumber":{"value":"1968","case_insensitive":true}}}');
+    expect(es({ year_from: 1700, year_to: 1710 })).toBe('{"bool":{"filter":[{"range":{"dateBegin":{"lte":"1710-12-31"}}},{"range":{"dateEnd":{"gte":"1700-01-01"}}}]}}');
+    // Without its lookup (lookup.ts) a document type finds nothing: no type is a search for everything.
+    expect(es({ document_type: 'letter' })).toBe('{"match_none":{}}');
+  });
+
+  it('refuses what is no id, or years the wrong way round', () => {
+    expect(() => treeOfArgs({ entities: ['Batavia'] })).toThrow(/Not a place, person, ship/);
+    expect(() => treeOfArgs({ entities: ['NL-HaNA_1.04.02_1968_0347'] })).toThrow(/Not a place, person, ship/);
+    expect(() => treeOfArgs({ year_from: 1710, year_to: 1700 })).toThrow(/is after year_to/);
+    expect(() => treeOfArgs({ query: '(paard' })).toThrow(/bracket is not closed/);
   });
 });
 

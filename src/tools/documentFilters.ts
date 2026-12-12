@@ -127,9 +127,13 @@ const RECORD_MATCHING = {
 const valueOf = (text: string): Node => (hasWildcard(text) ? { type: 'wildcard', value: text } : /[^\p{L}\p{N}_.-]/u.test(text) ? { type: 'phrase', value: text } : { type: 'term', value: text });
 const field = (name: string, text: string): Node => ({ type: 'field', field: name, clause: valueOf(text.trim()) });
 
-export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocumentQuery> {
+/**
+ * The query and the other parameters as one tree, each parameter as the field that it is: what
+ * the search link holds. Without the lookups, the names and variants, and the region. Pure.
+ */
+export function treeOfArgs(args: DocumentFilterArgs): { tree: Node | null; notes: string[] } {
   const parsed = parse(args.query ?? '');
-  const clauses: Node[] = parsed.tree ? [parsed.tree] : [];
+  const clauses: Node[] = parsed.tree ? (parsed.tree.type === 'and' ? [...parsed.tree.clauses] : [parsed.tree]) : [];
 
   const unknown: string[] = [];
   for (const entity of args.entities ?? []) {
@@ -144,10 +148,15 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   if (args.language?.trim()) clauses.push(field('language', args.language));
   if (args.inventory?.trim()) clauses.push(field('inventory', args.inventory));
   if (args.document_type?.trim()) clauses.push(field('doctype', args.document_type));
+  if (args.year_from !== undefined && args.year_to !== undefined && args.year_from > args.year_to) throw new Error(`year_from (${args.year_from}) is after year_to (${args.year_to}).`);
   if (args.year_from !== undefined || args.year_to !== undefined) clauses.push({ type: 'year', from: args.year_from ?? 1500, to: args.year_to ?? 1900 });
+  return { tree: clauses.length > 1 ? { type: 'and', clauses } : (clauses[0] ?? null), notes: parsed.notes };
+}
 
-  const { tree: linked, resolved, resolutions } = await resolveQuery(clauses.length > 1 ? { type: 'and', clauses } : (clauses[0] ?? null));
-  for (const note of parsed.notes) resolutions.push({ field: 'query', input: args.query ?? '', method: note });
+export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocumentQuery> {
+  const given = treeOfArgs(args);
+  const { tree: linked, resolved, resolutions } = await resolveQuery(given.tree);
+  for (const note of given.notes) resolutions.push({ field: 'query', input: args.query ?? '', method: note });
 
   // A record that is given by id: by the mentions that are linked to it, or by its names as well.
   const names = await recordNames(linked);

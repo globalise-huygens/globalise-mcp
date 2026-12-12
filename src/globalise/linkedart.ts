@@ -2,7 +2,7 @@
 // and documents, SKOS for thesaurus concepts). Some records are several MB (a ship with all its
 // voyages), so the summary is an outline with counts, and single properties can be paged.
 
-import { isGlobaliseUri, viewerUrlForScan } from './ids.ts';
+import { isGlobaliseUri } from './ids.ts';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
@@ -131,12 +131,15 @@ export function citedSources(record: Obj, limit = 30): string[] {
   return [...out].slice(0, limit).map(describeScanSource);
 }
 
-/** Sources that are scan filenames (nl-hana_1.04.02_6616_0299.jpg) become scan ids with a viewer link. */
+/**
+ * A source that is the file name of a scan (nl-hana_1.04.02_6616_0299.jpg) as a scan id. Without a
+ * link to the viewer: the records of persons cite scans of the pay ledgers and other series of the
+ * archive, which Globalise does not have.
+ */
 function describeScanSource(source: string): string {
   const match = /^nl-hana_([\d.]+)_([^_]+)_(\d+)\.jpe?g$/i.exec(source.trim());
   if (!match) return source;
-  const scanId = `NL-HaNA_${match[1]}_${match[2]}_${match[3]}`;
-  return `scan ${scanId} (open with get_scan; viewer: ${viewerUrlForScan(scanId)})`;
+  return `scan NL-HaNA_${match[1]}_${match[2]}_${match[3]} of the Nationaal Archief (Globalise has the scans of the Overgekomen Brieven en Papieren only: get_scan answers when this one is among them)`;
 }
 
 export interface RecordSummary {
