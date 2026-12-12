@@ -4,7 +4,6 @@
 
 import { config } from '../config.ts';
 import { placeGraph, regionOf, type PlaceGraph, type PlaceNode, type RegionSpec } from '../globalise/places.ts';
-import type { Chip } from '../globalise/query.ts';
 
 const BIAS_PAGE = `${config.websiteBase}/research-responsibly/ethics/bias-and-limitations.md`;
 
@@ -22,21 +21,31 @@ export const PLACE_LIMITATIONS = {
 
 type Scope = 'mentions' | 'place_of_writing' | 'either';
 
+/** A part of a search that is about a place: a place or a word derived from one (by id or by name), a region, a place of writing. */
+export interface PlaceCriterion {
+  field: 'place' | 'origin' | 'within' | 'settlement';
+  text: string;
+  /** The place record, for a search by id. */
+  id?: string;
+}
+
 export interface PlaceExplanationInput {
-  chips: Chip[];
+  criteria: PlaceCriterion[];
   region?: RegionSpec;
   scope?: Scope;
   /** Places of writing matched for a region (place_of_writing / either). */
   regionSettlements?: string[];
+  /** A place given by id is also searched by its names (match_records=links_and_names). */
+  withNames?: boolean;
 }
 
 const name = (graph: PlaceGraph, id: string) => `${graph.nodes.get(id)?.label ?? id} (${id})`;
 
 /** The explanation block, or null when the search involves no places at all. */
 export async function explainPlaces(input: PlaceExplanationInput): Promise<Record<string, unknown> | null> {
-  const placeChips = input.chips.filter((c) => c.fieldKey === 'place');
-  const withinChips = input.chips.filter((c) => c.fieldKey === 'within' && c.id !== 'region');
-  const settlementChips = input.chips.filter((c) => c.fieldKey === 'settlement');
+  const placeChips = input.criteria.filter((c) => c.field === 'place' || c.field === 'origin');
+  const withinChips = input.criteria.filter((c) => c.field === 'within');
+  const settlementChips = input.criteria.filter((c) => c.field === 'settlement');
   const hasRegion = !!input.region && !!(input.region.within || input.region.bbox || input.region.near);
   if (!placeChips.length && !withinChips.length && !settlementChips.length && !hasRegion) return null;
 
@@ -47,20 +56,23 @@ export async function explainPlaces(input: PlaceExplanationInput): Promise<Recor
 
   for (const chip of placeChips) {
     const node = chip.id ? graph?.nodes.get(chip.id) : undefined;
+    const derived = chip.field === 'origin';
     if (chip.id) {
       used.push({
-        criterion: `place:${chip.id}`,
+        criterion: `${chip.field}:${chip.id}`,
         place: graph ? name(graph, chip.id) : chip.id,
-        matches: 'mentions linked to this exact place record, in any spelling',
+        matches: derived
+          ? 'words derived from the name of this place (Javaan, Bataviase) that are linked to this exact place record'
+          : `every mention linked to this exact place record, in any spelling: its names and the words derived from them${input.withNames ? '; and its names and linked spellings as words in a tagged place name, linked or not (record_matching)' : ''}`,
         ...(node ? { corpus_documents_mentioning_it: node.documents } : {}),
         ...(node && node.documents === 0 ? { warning: zeroLinkedHint(graph!, node) } : {}),
       });
       if (node?.children.length) notUsed.add(`The ${node.children.length} place(s) recorded as part of ${name(graph!, node.id)} (use region={"within":"${node.id}"} or within:${node.id} to include them).`);
       if (node?.overlaps.length) notUsed.add(`Overlapping records of the same name: ${node.overlaps.map((o) => name(graph!, o)).join(', ')}.`);
-      notUsed.add('Mentions of the place that were not linked, or were linked to another record.');
+      notUsed.add(input.withNames ? 'Mentions of the place in a spelling that is neither a name of its record nor linked to it elsewhere.' : 'Mentions of the place that were not linked, or were linked to another record (match_records="links_and_names" also searches its names).');
     } else {
-      used.push({ criterion: `place:${chip.value}`, matches: 'words with this spelling (wildcards allowed) inside a Place tag; no place record involved' });
-      notUsed.add(`Other spellings of the place, and untagged occurrences of "${chip.value}". Resolve the place to an id with search_reference_data for complete results.`);
+      used.push({ criterion: `${chip.field}:${chip.text}`, matches: `words with this spelling (wildcards allowed) inside ${derived ? 'a word tagged as derived from a place name' : 'a tagged place name'}; no place record involved` });
+      notUsed.add(`Other spellings of the place, and untagged occurrences of "${chip.text}". Resolve the place to an id with search_reference_data for a search by identity.`);
     }
   }
 
@@ -105,11 +117,11 @@ export async function explainPlaces(input: PlaceExplanationInput): Promise<Recor
     if (scope !== 'mentions') limitations.add(PLACE_LIMITATIONS.writing);
   };
 
-  for (const chip of withinChips) await describeRegion({ within: chip.value }, `within:${chip.value}`, 'mentions');
+  for (const chip of withinChips) await describeRegion({ within: chip.id ?? chip.text }, `within:${chip.text}`, 'mentions');
   if (hasRegion) await describeRegion(input.region!, `region=${JSON.stringify(input.region)}`, input.scope ?? 'mentions');
 
   for (const chip of settlementChips) {
-    used.push({ criterion: `settlement:${chip.value}`, matches: 'the place-of-writing field, exact spelling (case-insensitive; wildcards allowed); not linked to place records' });
+    used.push({ criterion: `settlement:${chip.text}`, matches: 'the place-of-writing field, exact spelling (case-insensitive; wildcards allowed); not linked to place records' });
     notUsed.add('Documents whose place of writing is spelled differently or not recorded.');
     limitations.add(PLACE_LIMITATIONS.writing);
   }

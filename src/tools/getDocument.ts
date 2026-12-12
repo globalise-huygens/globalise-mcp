@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
-import { parseAnnotated, plainText, renderSegments, summariseEntities, type TextFormat } from '../globalise/annotatedText.ts';
+import { parseAnnotated, plainText, renderSegments, summariseEntities, type Counted, type TextFormat } from '../globalise/annotatedText.ts';
 import { DATE_BEGIN, DATE_END, languageName, settlementParts } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentScanIds, localId, parseId, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
@@ -9,6 +9,7 @@ import { placeGraph } from '../globalise/places.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { locateInText, locateQuote, scanTranscription } from '../globalise/scan.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
+import { RECORD_PAGES, recordPage } from '../globalise/referenceContext.ts';
 import { documentTranslations, TRANSLATION_NOTE, type PageTranslation } from '../globalise/translations.ts';
 import { CAVEATS, json, provenance, READ_ONLY, safe } from './common.ts';
 
@@ -30,10 +31,10 @@ export function registerGetDocument(server: McpServer) {
     {
       title: 'Read a VOC document',
       description:
-        'Returns one document: metadata (title, date, place of writing, document types, languages, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of tagged places, roles and annotation types, and its scans with viewer links, and the English machine translation of its pages (translation=pages). With locate_quote, finds the passage in the text and the scan(s) it is on, so it can be checked with get_scan, and gives a viewer link that opens the document at that passage with it highlighted.',
+        'Returns one document: metadata (title, date, place of writing, document types, languages, archive path), its transcription (paged by characters; "inline" shows entity/event tags with ids), a summary of what its text is linked to (places, persons, ships, organisations, polities, concepts) and of its classes of mentions and events, its scans with viewer links, and the English machine translation of its pages (translation=pages). With locate_quote, finds the passage in the text and the scan(s) it is on, so it can be checked with get_scan, and gives a viewer link that opens the document at that passage with it highlighted.',
       inputSchema: {
         document_id: z.string().describe('Document id (e.g. NL-HaNA_1.04.02_1968_0347-0350) or its URI.'),
-        text_format: z.enum(['plain', 'inline', 'none']).default('plain'),
+        text_format: z.enum(['plain', 'inline', 'none']).default('plain').describe('inline shows the tags as [text]{class links}, e.g. [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>}, [gearriveert]{Arriving}.'),
         offset: z.number().int().min(0).default(0).describe('Character offset into the text, for paging long documents.'),
         max_chars: z.number().int().min(500).max(40_000).default(12_000),
         locate_quote: z.string().max(500).optional().describe('A passage (a few words is enough) to find among the document\'s scans.'),
@@ -62,10 +63,17 @@ export function registerGetDocument(server: McpServer) {
       const entities = summariseEntities(segments, 30);
       const typeIds = (Array.isArray(s.type) ? s.type : s.type ? [s.type] : []).map((uri: unknown) => parseId(String(uri))?.id ?? localId(String(uri)));
       const languages = (Array.isArray(s.language) ? s.language : s.language ? [s.language] : []).map(String);
-      const [placeLabels, roleLabels] = await Promise.all([
-        preferredPlaceLabels(entities.places.map((p) => p.placeId)),
-        conceptLabels([...entities.roles.map((r) => r.conceptId), ...typeIds]),
+      const ids = (items: Counted[]) => items.map((item) => item.id);
+      const none = () => new Map<string, string | null>();
+      const [placeLabels, personLabels, shipLabels, organisationLabels, polityLabels, conceptNames] = await Promise.all([
+        preferredPlaceLabels(ids(entities.linked.place)),
+        labelsFor('persons', ids(entities.linked.person)).catch(none),
+        labelsFor('ships', ids(entities.linked.ship)).catch(none),
+        labelsFor('organisations', ids(entities.linked.group)).catch(none),
+        labelsFor('polities', ids(entities.linked.polity)).catch(none),
+        conceptLabels([...ids(entities.concepts), ...typeIds]),
       ]);
+      const labelled = (items: Counted[], labels: Map<string, string | null>) => items.map((item) => ({ ...item, label: labels.get(item.id) ?? null }));
 
       const scanIds = documentScanIds(parsed.id);
       const translations = await documentTranslations(parsed.id).then((pages) => pages, (error: unknown) => String(error instanceof Error ? error.message : error));
@@ -77,7 +85,7 @@ export function registerGetDocument(server: McpServer) {
         title: s.title,
         date: { start: s[DATE_BEGIN], end: s[DATE_END] },
         settlement: settlementParts(s.settlement).join(', ') || null,
-        ...(typeIds.length ? { document_types: typeIds.map((id: string) => ({ id, label: roleLabels.get(id) ?? id })) } : {}),
+        ...(typeIds.length ? { document_types: typeIds.map((id: string) => ({ id, label: conceptNames.get(id) ?? id, object_card_url: recordPage('thesaurus', id) })) } : {}),
         ...(languages.length ? { languages: languages.map((code: string) => ({ code, name: languageName(code) })) } : {}),
         inventory: s.inventoryNumber,
         archive_path: s.archiveDescription,
@@ -96,12 +104,16 @@ export function registerGetDocument(server: McpServer) {
               },
         translation: translationPart(translations, scanIds, args.translation ?? 'none', args.translation_from_scan ?? 1, maxChars),
         tagged_entities: {
-          places: entities.places.map((p) => ({ ...p, label: placeLabels.get(p.placeId) ?? null })),
-          roles: entities.roles.map((r) => ({ ...r, label: roleLabels.get(r.conceptId) ?? null })),
-          person_names: entities.personNames,
-          annotation_type_counts: entities.annotationTypes,
-          ...(Object.keys(entities.otherTokens).length ? { other_annotation_tokens: entities.otherTokens } : {}),
-          counting: 'mentions = runs of tagged words (the index tags every word of a name by itself)',
+          places: labelled(entities.linked.place, placeLabels),
+          persons: labelled(entities.linked.person, personLabels),
+          ships: labelled(entities.linked.ship, shipLabels),
+          organisations: labelled(entities.linked.group, organisationLabels),
+          polities: labelled(entities.linked.polity, polityLabels),
+          concepts: labelled(entities.concepts, conceptNames),
+          person_names_without_a_record: entities.unlinkedPersonNames,
+          mentions_per_class: entities.classes,
+          mentions_per_event_class: entities.events,
+          note: `places, persons, ships, organisations, polities and concepts = what the words of the text are linked to (ids for get_record and for search_documents), with the spellings linked and the number of mentions; a mention is a run of tagged words (the index tags every word of a name by itself). Classes: globalise_about topic data_model. ${RECORD_PAGES}`,
         },
         scans: {
           count: scanIds.length,

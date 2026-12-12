@@ -7,6 +7,7 @@ import { config } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentContainsScan, documentScanIds, iiifImageUrl, parseId, scanRef, uriFor, viewerUrlForScan } from '../globalise/ids.ts';
 import { fetchImageBase64, locateQuote, scanAnnotations, scanImage, scanTranscription } from '../globalise/scan.ts';
+import { namedRecords, RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { CAVEATS, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = {
@@ -62,6 +63,9 @@ export function registerGetScan(server: McpServer) {
       const scansInDocument = document ? documentScanIds(document.document_id) : [];
       const position = scansInDocument.indexOf(ref.scanId);
 
+      // What the annotations are linked to, by name: the reference data behind the addresses.
+      const linked = await namedRecords(annotations.slice(0, 150).flatMap((a) => a.links)).catch(() => new Map<string, string>());
+
       const result = {
         scan_id: ref.scanId,
         uri: ref.canvasUri,
@@ -113,10 +117,10 @@ export function registerGetScan(server: McpServer) {
                 type: a.type,
                 text: a.quote ?? a.label,
                 classification: a.classification,
-                ...(a.links.length ? { links: a.links } : {}),
+                ...(a.links.length ? { linked_to: a.links.map((uri) => linked.get(uri) ?? uri) } : {}),
                 ...(a.id ? { viewer_url: viewerUrlForScan(ref.scanId, a.id) } : {}),
               })),
-              annotations_note: 'viewer_url of an annotation opens this scan in the Globalise viewer with that mention highlighted: the most precise link to a passage on a scan.',
+              annotations_note: `viewer_url of an annotation opens this scan in the Globalise viewer with that mention highlighted: the most precise link to a passage on a scan. linked_to = the records and concepts that the annotation is linked to, by label and key. ${RECORD_PAGES}`,
               ...(annotations.length > 150 ? { annotations_truncated: annotations.length } : {}),
             }),
         provenance: provenance(

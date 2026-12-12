@@ -12,8 +12,9 @@
 //   conversion CU_Uijt_1065                    currency/unit conversions (rates at a place and date)
 //
 // The object indices key their records as "<kind>:<id>" (place:GLOB2_937), and their hierarchy
-// fields hold such keys too; the documents index still uses the bare ids (placeId:GLOB2_937).
-// Use esId / localId to go between the two.
+// fields hold such keys too; the text of the documents links a word to a record with the same key
+// as a token (place:GLOB2_937, person:Person_26312, group:ORG_1). Use esId / localId to go between
+// a key and a bare id.
 
 import { config } from '../config.ts';
 

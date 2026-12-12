@@ -1,5 +1,5 @@
 import { config, INDICES, type IndexKey } from '../config.ts';
-import { bodyFits, fetchJson, UpstreamError } from '../util/http.ts';
+import { fetchJson, UpstreamError } from '../util/http.ts';
 
 export interface EsHit<S = Record<string, unknown>> {
   _index: string;
@@ -34,25 +34,6 @@ export function failIfNotWhole<R extends { _shards?: EsResponse['_shards'] }>(re
 export async function esSearch<S = Record<string, unknown>>(index: IndexKey, body: Record<string, unknown>): Promise<EsResponse<S>> {
   const url = `${config.searchBase}/${INDICES[index]}/_search`;
   return failIfNotWhole(await fetchJson<EsResponse<S>>(url, { method: 'POST', body: JSON.stringify(body), contentType: 'application/json' }), url);
-}
-
-/**
- * Splits items into batches whose request (made by `bodyOf`) fits within what the search server
- * takes, the largest first: halves a batch until it fits. A single item that does not fit stays
- * a batch of its own, and fails with a message when sent.
- */
-export function batchesThatFit<T>(items: T[], bodyOf: (batch: T[]) => unknown, largest = 1000): T[][] {
-  const out: T[][] = [];
-  const place = (batch: T[]) => {
-    if (batch.length <= 1 || bodyFits(JSON.stringify(bodyOf(batch)))) out.push(batch);
-    else {
-      const half = Math.ceil(batch.length / 2);
-      place(batch.slice(0, half));
-      place(batch.slice(half));
-    }
-  };
-  for (let i = 0; i < items.length; i += largest) place(items.slice(i, i + largest));
-  return out;
 }
 
 /** One search over several indices (e.g. every object index with a `place` field). */

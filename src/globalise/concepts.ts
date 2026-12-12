@@ -8,6 +8,8 @@
 
 import { LruCache } from '../util/cache.ts';
 import { fetchJson } from '../util/http.ts';
+import { tokenTerm } from './compile.ts';
+import { conceptToken } from './documentFields.ts';
 import { esMsearch, esSearch } from './es.ts';
 import { localId, parseId, uriFor, wayLevels } from './ids.ts';
 import { labelOf } from './linkedart.ts';
@@ -141,7 +143,7 @@ export async function resolveConceptInput(input: string): Promise<ResolvedConcep
   };
 }
 
-/** Persons + documents classified with each concept (narrower included), for choosing among homonyms. */
+/** Persons classified with each concept (narrower included) + documents linked to it, for choosing among homonyms. */
 async function conceptUses(ids: string[]): Promise<Map<string, number>> {
   const filters = (make: (id: string) => Record<string, unknown>) => ({ filters: { filters: Object.fromEntries(ids.map((id) => [id, make(id)])) } });
   const responses = await esMsearch([
@@ -158,7 +160,7 @@ async function conceptUses(ids: string[]): Promise<Map<string, number>> {
         size: 0,
         aggs: {
           uses: filters((id) => ({
-            bool: { should: [{ term: { annotatedText: `personId:${id}` } }, { match_phrase: { professionIdPaths: id } }, { match_phrase: { documentTypeIdPaths: id } }], minimum_should_match: 1 },
+            bool: { should: [tokenTerm(conceptToken(id)), { match_phrase: { documentTypeIdPaths: id } }], minimum_should_match: 1 },
           })),
         },
       },

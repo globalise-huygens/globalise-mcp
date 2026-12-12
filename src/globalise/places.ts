@@ -19,16 +19,17 @@
 // three records that overlap). The modern administrative regions (NEW_ADMIN_…) have records of
 // their own since 6 December 2026, with a label but no title; a few levels still have no record.
 //
-// The text links mentions to place ids (placeId:<id>), but only to some kinds of record: regions
+// The text links mentions to place ids (place:<id>), but only to some kinds of record: regions
 // are matched by expanding them to the ids of the places they contain and keeping those that
 // occur in the text.
 
 import { config } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
 import { fetchJson } from '../util/http.ts';
-import { parseWords } from './annotatedText.ts';
-import { countParts, settlementPlace } from './documentFields.ts';
-import { batchesThatFit, esSearch, esSearchIndices, splitTitles } from './es.ts';
+import { BETWEEN_WORDS, linkOf, parseWords } from './annotatedText.ts';
+import { anyToken, tokenTerm } from './compile.ts';
+import { countParts, linkToken, settlementPlace } from './documentFields.ts';
+import { esSearch, esSearchIndices, splitTitles } from './es.ts';
 import { localId, parseId, uriFor, wayLeaves } from './ids.ts';
 
 export interface GeoPoint {
@@ -205,22 +206,14 @@ async function loadPlaceGraph(): Promise<PlaceGraph> {
   return buildPlaceGraph(records, { ways, labels, documents, indexVersion });
 }
 
-/** One filters aggregation that counts the documents of a query per place id. */
-const placeCountBody = (query: Record<string, unknown>, ids: string[]) => ({
-  size: 0,
-  query,
-  aggs: { places: { filters: { filters: Object.fromEntries(ids.map((id) => [id, placeTerm(id)])) } } },
-});
-
-/**
- * Documents of a query per place id: one filters aggregation per request, in batches small
- * enough for the search server (it takes about 10 KB).
- */
+/** Documents of a query per place id: one filters aggregation per 1000 places. */
 async function countPerPlace(query: Record<string, unknown>, ids: string[]): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
+  const batches: string[][] = [];
+  for (let i = 0; i < ids.length; i += 1000) batches.push(ids.slice(i, i + 1000));
   await Promise.all(
-    batchesThatFit(ids, (batch) => placeCountBody(query, batch)).map(async (batch) => {
-      const data = await esSearch('documents', placeCountBody(query, batch));
+    batches.map(async (batch) => {
+      const data = await esSearch('documents', { size: 0, query, aggs: { places: { filters: { filters: Object.fromEntries(batch.map((id) => [id, placeTerm(id)])) } } } });
       for (const [id, bucket] of Object.entries<any>(data.aggregations?.places?.buckets ?? {})) counts.set(id, bucket.doc_count ?? 0);
     }),
   );
@@ -230,29 +223,14 @@ async function countPerPlace(query: Record<string, unknown>, ids: string[]): Pro
 /** Documents linking each id. */
 const documentCounts = (ids: string[]) => countPerPlace({ match_all: {} }, ids);
 
-export const placeTerm = (id: string) => ({ term: { annotatedText: `placeId:${id}` } });
+/** Documents whose text links a mention to this place. */
+export const placeTerm = (id: string) => tokenTerm(linkToken('place', id));
 
 /** Documents mentioning any of these places. */
-export const anyPlaceClause = (ids: string[]) => (ids.length ? { terms: { annotatedText: ids.map((id) => `placeId:${id}`) } } : { match_none: {} });
-
-/** Span version of anyPlaceClause, for proximity searches. */
-export function anyPlaceSpan(ids: string[]): Record<string, unknown> | null {
-  if (!ids.length) return null;
-  const spans = ids.map((id) => ({ span_term: { annotatedText: `placeId:${id}` } }));
-  return spans.length === 1 ? spans[0] : { span_or: { clauses: spans } };
-}
-
-/** Largest region that may be used inside a proximity group (one span clause per place). */
-export const MAX_SPAN_PLACES = 1000;
+export const anyPlaceClause = (ids: string[]) => anyToken(ids.map((id) => linkToken('place', id)));
 
 /** Name and id of a place, for tool output. */
 export const placeName = (graph: PlaceGraph, id: string): string => `${graph.nodes.get(id)?.label ?? id} (${id})`;
-
-/**
- * The records in another object index linked to a place or to any place within it: their `place`
- * field has the place at some level of a way (match_phrase finds the whole key as consecutive tokens).
- */
-export const recordsAtPlaceClause = (id: string, field = 'place') => ({ match_phrase: { [field]: `place:${id}` } });
 
 // --- Geometry -----------------------------------------------------------------------------
 
@@ -547,9 +525,6 @@ export interface DocumentPlace {
   spellings: string[];
 }
 
-// Between two words of one name: spaces, at most one line break.
-const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
-
 /**
  * Linked places in highlight fragments, most mentioned first. Pure. The index links every word of
  * a name by itself, so a run of words linked to the same place is one mention, also when a
@@ -571,15 +546,16 @@ export function placesInFragments(fragments: string[]): DocumentPlace[] {
     let between = '';
     let atStart = true;
     for (const segment of parseWords(fragment)) {
-      if (typeof segment === 'string' || !segment.placeId) {
+      const place = typeof segment === 'string' ? undefined : linkOf(segment, 'place');
+      if (typeof segment === 'string' || !place) {
         between += typeof segment === 'string' ? segment : segment.surface;
         continue;
       }
       const current = open as { id: string; surface: string } | null;
-      if (current && current.id === segment.placeId && (atStart ? !between.trim() : BETWEEN_WORDS.test(between))) current.surface += ` ${segment.surface}`;
+      if (current && current.id === place && (atStart ? !between.trim() : BETWEEN_WORDS.test(between))) current.surface += ` ${segment.surface}`;
       else {
         close();
-        open = { id: segment.placeId, surface: segment.surface };
+        open = { id: place, surface: segment.surface };
       }
       between = '';
       atStart = false;
@@ -594,7 +570,7 @@ export function placesInFragments(fragments: string[]): DocumentPlace[] {
 
 /**
  * Every linked place in each document (by persistent URI), in one request: the annotated
- * highlighter returns just the spans matching placeId:*, each carrying its own placeId.
+ * highlighter returns just the words with a place: token, each carrying the id of its place.
  */
 export async function placesInDocuments(uris: string[]): Promise<Map<string, DocumentPlace[]>> {
   const out = new Map<string, DocumentPlace[]>();
@@ -605,7 +581,7 @@ export async function placesInDocuments(uris: string[]): Promise<Map<string, Doc
     query: { bool: { filter: [{ terms: { id: uris } }] } },
     highlight: {
       fields: {
-        annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: { prefix: { annotatedText: 'placeId:' } } },
+        annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: { prefix: { annotatedText: 'place:' } } },
       },
     },
   });

@@ -1,14 +1,30 @@
-// Labels for ids and ids for labels: the indexed fields mostly hold thesaurus and place ids,
-// and typed field values (profession:koopman) need to be resolved to ids before searching.
+// What the values of a query refer to in the reference data. The text of the documents holds ids
+// (place:GLOB2_894, thesaurus:<id>), not the names and labels that are typed, so before a query is
+// compiled its values are looked up here, as resolveQuery.server.ts of the portal does:
+//
+//   an id in a field of its kind    place:GLOB2_937, person:Person_26312, profession:<uuid>: that
+//                                   record itself (what a picked suggestion is in the portal)
+//   a label in a concept field      every concept with that label, among the concepts of the field,
+//                                   with every concept below them (the text has a token for a
+//                                   concept itself, none for what is above it)
+//   a name after polity:            every polity with that name, or with a ruler of that name
+//   within:<place>                  the places of a region that the text is linked to (not in the portal)
+//
+// A record that is given by id can also be searched by its names (recordNames, withNames): the
+// user chooses between the links of Globalise alone and the names as well.
+//
+// Each lookup is reported, so that an answer can say how its search was read.
 
 import type { IndexKey } from '../config.ts';
 import { LruCache } from '../util/cache.ts';
+import { linkedQuery, lookupKey, nothingResolved, type Resolved } from './compile.ts';
+import { ENTITY_CLASSES, fieldOf, findEventToken, languageCode, languageName, recordOf, settlementParts, type FieldSearch } from './documentFields.ts';
 import { esSearch } from './es.ts';
-import { localId, parseId } from './ids.ts';
+import { esId, localId, parseId, type EntityKind } from './ids.ts';
+import { resolveRegion, type RegionSpec } from './places.ts';
+import { countEstimate } from './mentions.ts';
+import { leaves, rewrite, type Node } from './query.ts';
 import { allNames, displayName, recordKey } from './records.ts';
-import { MAX_SPAN_PLACES, resolveRegion, type RegionSpec } from './places.ts';
-import { languageCode, languageName, settlementParts } from './documentFields.ts';
-import { type Chip, hasWildcard } from './query.ts';
 
 const labelCache = new LruCache<string | null>(20_000, 6 * 60 * 60_000);
 
@@ -42,61 +58,60 @@ export async function resolveConcept(value: string): Promise<{ id: string; label
   return best ? { id: localId(best._id), label: displayName('concepts', best._source, localId(best._id)) } : null;
 }
 
-/** Most concepts searched as one (personId:<id> each): more do not fit in a request to the search server. */
-export const MAX_NARROWER = 350;
+// --- Concepts -----------------------------------------------------------------------------
 
-export interface ConceptFamily {
-  /** The concept and the concepts below it that are searched. */
-  ids: string[];
-  /** Concepts below it in the thesaurus. */
-  below: number;
-  /** Concepts below it left out because there were too many (the least used by persons). */
-  left_out: number;
+// As many concepts or records as a typed name is looked up for. A name that more of them have is
+// not searched with a part of them.
+const MAX_CONCEPTS = 1000;
+const MAX_RECORDS = 300;
+
+/** Concepts at or below any of these, on any way through the thesaurus. */
+const atOrBelow = (ids: readonly string[]) => ({ bool: { should: ids.map((id) => ({ match_phrase: { conceptPath: esId('thesaurus', id) } })), minimum_should_match: 1 } });
+
+/** The given concepts with every concept below them. */
+export async function conceptsWithBelow(ids: string[]): Promise<string[]> {
+  if (!ids.length) return [];
+  const data = await esSearch('concepts', { size: 10_000, _source: false, query: atOrBelow(ids) });
+  return [...new Set([...ids, ...data.hits.hits.map((hit) => localId(hit._id))])];
 }
 
-const familyCache = new LruCache<ConceptFamily>(2_000, 6 * 60 * 60_000);
+function tooMany(text: string, total: number, most: number): Error {
+  return new Error(`“${text}” is in the name of ${total} records; a search looks up ${most} at most. Give a fuller name, or an id from search_reference_data.`);
+}
 
 /**
- * A concept and every concept below it in the thesaurus (any way through it). The text tags a
- * person word with one concept (personId), so a search for "military occupations" asks for each
- * of them. A group with more than MAX_NARROWER keeps those that the person records use most.
+ * The concepts with a label, at or below the roots of a field. A concept whose label is exactly
+ * the text goes before those that have it in a longer label: koopman is the merchant, not also
+ * every "koopman van …".
  */
-export async function conceptFamily(id: string): Promise<ConceptFamily> {
-  const key = localId(id);
-  return familyCache.getOrCompute(key, async () => {
-    const data = await esSearch('concepts', { size: 5_000, _source: false, query: { match_phrase: { conceptPath: `thesaurus:${key}` } } });
-    const below = [...new Set(data.hits.hits.map((hit) => localId(hit._id)).filter((other) => other !== key))];
-    if (below.length + 1 <= MAX_NARROWER) return { ids: [key, ...below], below: below.length, left_out: 0 };
-    const used = await personUse(key);
-    const ranked = below.filter((other) => used.has(other)).sort((a, b) => (used.get(b) ?? 0) - (used.get(a) ?? 0)).slice(0, MAX_NARROWER - 1);
-    return { ids: [key, ...ranked], below: below.length, left_out: below.length - ranked.length };
+async function conceptsLabelled(text: string, isPattern: boolean, roots?: readonly string[]): Promise<Array<{ id: string; label: string }>> {
+  const named = isPattern ? { wildcard: { title: { value: text.toLowerCase() } } } : { match_phrase: { title: text } };
+  const data = await esSearch<{ title?: unknown; label?: unknown }>('concepts', {
+    size: MAX_CONCEPTS,
+    track_total_hits: true,
+    _source: ['title', 'label'],
+    query: roots ? { bool: { must: [named], filter: [atOrBelow(roots)] } } : named,
   });
+  if (data.hits.total.value > MAX_CONCEPTS) throw tooMany(text, data.hits.total.value, MAX_CONCEPTS);
+  const concepts = data.hits.hits.map((hit) => ({ id: localId(hit._id), label: displayName('concepts', hit._source, localId(hit._id)), names: allNames('concepts', hit._source).map((name) => name.toLowerCase()) }));
+  const exact = concepts.filter(({ names }) => names.includes(text.trim().toLowerCase()));
+  return (exact.length && !isPattern ? exact : concepts).map(({ id, label }) => ({ id, label }));
 }
 
-/** Person records at or below each concept below this one (occupations, statuses, identities). */
-async function personUse(id: string): Promise<Map<string, number>> {
-  const fields = ['personOccupation', 'personStatus', 'personIdentity'];
-  const include = `(.*\\|)?thesaurus:${id}(\\|.*)?`;
-  const data = await esSearch('persons', {
-    size: 0,
-    aggs: Object.fromEntries(fields.map((field) => [field, { terms: { field: `${field}.tree`, include, size: 5_000 } }])),
+/** The polities with a name: their own, or that of a ruler (`related`). */
+async function politiesNamed(text: string, isPattern: boolean): Promise<Array<{ id: string; label: string }>> {
+  const named = (field: string) => (isPattern ? { wildcard: { [field]: { value: text.toLowerCase() } } } : { match_phrase: { [field]: text } });
+  const data = await esSearch<{ label?: unknown; title?: unknown }>('polities', {
+    size: MAX_RECORDS,
+    track_total_hits: true,
+    _source: ['label', 'title'],
+    query: { bool: { should: [named('title'), named('related')], minimum_should_match: 1 } },
   });
-  const used = new Map<string, number>();
-  for (const field of fields) {
-    for (const bucket of data.aggregations?.[field]?.buckets ?? []) {
-      const leaf = localId(String(bucket.key).split('|').at(-1) ?? '');
-      used.set(leaf, Math.max(used.get(leaf) ?? 0, Number(bucket.doc_count)));
-    }
-  }
-  return used;
+  if (data.hits.total.value > MAX_RECORDS) throw tooMany(text, data.hits.total.value, MAX_RECORDS);
+  return data.hits.hits.map((hit) => ({ id: localId(hit._id), label: displayName('polities', hit._source, localId(hit._id)) }));
 }
 
-const NAMED_INDEX: Partial<Record<Chip['fieldKey'], IndexKey>> = {
-  person: 'persons',
-  ship: 'ships',
-  organisation: 'organisations',
-  polity: 'polities',
-};
+// --- Regions ------------------------------------------------------------------------------
 
 export interface Resolution {
   field: string;
@@ -146,95 +161,197 @@ export async function regionIds(spec: RegionSpec, field = 'region'): Promise<{ i
   };
 }
 
+// --- A whole query ------------------------------------------------------------------------
+
+export interface ResolvedQuery {
+  /** The tree with every id replaced by its record: a search by identity. */
+  tree: Node | null;
+  resolved: Resolved;
+  /** How each value was read, for the answer. */
+  resolutions: Resolution[];
+}
+
+const listed = (items: Array<{ id: string; label: string }>, most = 6) =>
+  items.slice(0, most).map(({ id, label }) => `${label} (${id})`).join(', ') + (items.length > most ? `, … ${items.length - most} more` : '');
+
+const classes = (search: Extract<FieldSearch, { classes?: unknown }>) => (search.classes ?? []).map((c) => ENTITY_CLASSES[c]).join(' or ');
+
 /**
- * Fills in ids and spelling variants on chips, so that e.g. `profession:koopman` becomes a
- * concept id and `ship:gzm_ship0511` becomes every recorded name of that ship. Mutates the chips.
- * Returns a human-readable account of what was resolved and how, for transparency.
+ * Looks up what the values of a query refer to. An id in a field of its kind becomes that record
+ * (with its label); labels, names and regions are looked up for the compiler.
  */
-export async function resolveChips(chips: Chip[]): Promise<Resolution[]> {
-  const notes: Resolution[] = [];
+export async function resolveQuery(input: Node | null): Promise<ResolvedQuery> {
+  const resolved = nothingResolved();
+  const resolutions: Resolution[] = [];
+  if (!input) return { tree: null, resolved, resolutions };
+
+  // 1. Ids as the value of a field of their kind are the records themselves.
+  const recordIds = new Map<IndexKey, string[]>();
+  const idOf = (node: Node, field: string | null): { index: IndexKey; kind: EntityKind; id: string } | null => {
+    if (!field || (node.type !== 'term' && node.type !== 'phrase')) return null;
+    const record = recordOf(fieldOf(field).search);
+    const parsed = record ? parseId(node.value) : null;
+    return record && parsed?.kind === record.kind ? { index: record.index, kind: record.kind, id: parsed.id } : null;
+  };
+  rewrite(input, (node, field) => {
+    const found = idOf(node, field);
+    if (found) recordIds.set(found.index, [...(recordIds.get(found.index) ?? []), found.id]);
+    return node;
+  });
+  const labels = new Map<IndexKey, Map<string, string | null>>(
+    await Promise.all([...recordIds].map(async ([index, ids]) => [index, await labelsFor(index, ids).catch(() => new Map<string, string | null>())] as const)),
+  );
+  const tree = rewrite(input, (node, field) => {
+    const found = idOf(node, field);
+    return found ? { type: 'entity', field: field!, id: esId(found.kind, found.id), label: labels.get(found.index)?.get(found.id) ?? found.id } : node;
+  });
+
+  // 2. What each value stands for.
+  const seen = new Set<string>();
   await Promise.all(
-    chips.map(async (chip) => {
-      if (chip.id || hasWildcard(chip.value)) return;
-      const parsed = parseId(chip.value);
-      const named = NAMED_INDEX[chip.fieldKey];
+    leaves(tree).map(async ({ field, node }) => {
+      if (!field || node.type === 'any' || node.type === 'year') return;
+      const { name, search } = fieldOf(field);
+      if (node.type === 'fuzzy' || node.type === 'regex') return;
+      const key = lookupKey(name, node);
+      if (seen.has(key)) return;
+      seen.add(key);
+      const text = node.type === 'entity' ? node.label : node.value;
+      const isPattern = node.type === 'wildcard';
+      const note = (resolution: Omit<Resolution, 'field' | 'input'>) => resolutions.push({ field: name, input: node.type === 'entity' ? localId(node.id) : text, ...resolution });
 
-      if (chip.fieldKey === 'within') {
-        const { ids, resolution } = await regionIds({ within: chip.value }, 'within');
-        if (ids.length > MAX_SPAN_PLACES) {
-          resolution.region!.notes = [...(resolution.region!.notes ?? []), `Large region (${ids.length} places): inside a proximity group only the ${MAX_SPAN_PLACES} most mentioned places are used.`];
-        }
-        chip.ids = ids;
-        chip.id = chip.value;
-        notes.push(resolution);
-        return;
-      }
-
-      if (chip.fieldKey === 'place') {
-        if (parsed?.kind === 'place') {
-          chip.id = parsed.id;
-          notes.push({ field: 'place', input: chip.value, resolvedTo: parsed.id, method: 'exact place id: matches every spelling tagged with this place in the text' });
-        } else {
-          notes.push({ field: 'place', input: chip.value, method: 'spelling match within text tagged as Place (no id): other spellings of the same place are missed; use search_reference_data to find the place id' });
-        }
-        return;
-      }
-
-      if (named) {
-        if (parsed && parsed.kind !== 'thesaurus') {
-          const variants = await variantsFor(named, parsed.id);
-          if (variants.length) {
-            chip.variants = variants;
-            chip.id = parsed.id;
-            notes.push({ field: chip.fieldKey, input: chip.value, resolvedTo: variants.join(' | '), method: 'record id → all recorded spellings, matched as phrases in the text (named entities are not linked by id in the text yet; homonyms will also match)' });
-            return;
+      switch (search.by) {
+        case 'mention':
+          if (node.type === 'entity') {
+            note({ resolvedTo: `${node.label} (${localId(node.id)})`, method: `by identity: the words that the text links to this record, in any spelling${search.linkedInClasses ? `, where they are tagged as ${classes(search)}` : ''}; mentions that were not linked to it are missed` });
+          } else {
+            note({ method: `by name: these words inside a mention tagged as ${classes(search)}, linked or not, in this spelling only${search.link ? `; for every spelling of one ${search.link === 'group' ? 'organisation' : search.link}, give its id (search_reference_data)` : ''}` });
           }
-        }
-        notes.push({ field: chip.fieldKey, input: chip.value, method: 'literal phrase match in the text (no record id given): spelling variants and HTR errors are missed' });
-        return;
-      }
-
-      if (chip.fieldKey === 'language') {
-        const code = languageCode(chip.value);
-        notes.push({ field: 'language', input: chip.value, resolvedTo: `${code} (${languageName(code)})`, method: 'language of the document (ISO 639-3 code in the index); a document can have several' });
-        return;
-      }
-
-      if (chip.fieldKey === 'settlement') {
-        notes.push({ field: 'settlement', input: chip.value, resolvedTo: settlementParts(chip.value).join(' | '), method: 'place of writing by name (exact, any case); a document sent from more than one settlement ("Batavia,Surat") is found by each of them' });
-        return;
-      }
-
-      if (['role', 'profession', 'concept', 'documenttype'].includes(chip.fieldKey)) {
-        let resolved: { id: string; label?: string; method: string } | null = null;
-        if (parsed?.kind === 'thesaurus') resolved = { id: parsed.id, method: 'thesaurus concept id' };
-        else {
-          // A label can be in several vocabularies ("military occupations" in Occupations and in a
-          // glossary): take the most used, and say which others there are. concepts.ts imports
-          // this module, hence the import here.
-          const { resolveConceptInput } = await import('./concepts.ts');
-          const concept = await resolveConceptInput(chip.value).catch(() => null);
-          if (concept) {
-            const others = concept.alternatives?.length ? `; other concepts with this label: ${concept.alternatives.map((a) => `${a.label} (${a.id}${a.vocabulary ? `, ${a.vocabulary}` : ''})`).join(', ')}` : '';
-            resolved = { id: concept.id, label: concept.label, method: `${concept.method}${others}` };
-          }
-        }
-        if (!resolved) {
-          notes.push({ field: chip.fieldKey, input: chip.value, method: 'no thesaurus concept found for this label' });
           return;
+        case 'link': {
+          if (node.type === 'entity') return void note({ resolvedTo: `${node.label} (${localId(node.id)})`, method: 'the words that the text links to this record; few mentions are linked to a polity' });
+          const records = await politiesNamed(text, isPattern);
+          resolved.records.set(key, records.map((record) => record.id));
+          return void note({ resolvedTo: records.length ? listed(records) : 'no polity with this name', method: 'every polity with this name, or with a ruler of this name, each where a word of the text is linked to it (few are); for the name as words use organisation: or place:' });
         }
-        chip.id = resolved.id;
-        let method = resolved.method;
-        if (chip.fieldKey === 'profession' || chip.fieldKey === 'concept') {
-          const family = await conceptFamily(resolved.id);
-          chip.ids = family.ids;
-          method += `; person mentions tagged with it or with one of the ${family.below} concepts below it in the thesaurus`;
-          if (family.left_out) method += ` (${family.left_out} of them, least used by person records, left out: too many for one search; pick a narrower concept to search them)`;
+        case 'concept': {
+          // A wildcard in a field with classes is about the words of its mentions, not about labels.
+          if (isPattern && search.classes) return void note({ method: `words that fit the pattern inside a mention tagged as ${classes(search)}` });
+          const concepts = node.type === 'entity' ? [{ id: localId(node.id), label: node.label }] : await conceptsLabelled(text, isPattern, search.roots);
+          const ids = concepts.map((concept) => concept.id);
+          const withNarrower = search.inText ? await conceptsWithBelow(ids) : ids;
+          resolved.concepts.set(key, { ids, withNarrower });
+          const where = search.inText ? 'where a word of the text is linked to one of them' : 'by the type of the document';
+          const asWords = node.type !== 'entity' && search.classes ? `; also the word itself inside a mention tagged as ${classes(search)}` : '';
+          return void note({
+            resolvedTo: concepts.length ? listed(concepts) : 'no concept with this label',
+            method: `${node.type === 'entity' ? 'this concept' : `every concept with this label${search.roots ? ` among the concepts of ${name}:` : ''}`}, with the ${withNarrower.length - ids.length || 'no'} concept(s) below ${ids.length === 1 ? 'it' : 'them'}, ${where}${asWords}`,
+          });
         }
-        if (chip.fieldKey === 'documenttype') method += '; narrower document types included';
-        notes.push({ field: chip.fieldKey, input: chip.value, resolvedTo: resolved.label ? `${resolved.label} (${resolved.id})` : resolved.id, method });
+        case 'region': {
+          const { ids, resolution } = await regionIds({ within: node.type === 'entity' ? localId(node.id) : text }, name);
+          resolved.regions.set(key, ids);
+          return void resolutions.push({ ...resolution, input: text });
+        }
+        case 'event':
+          return void note({ resolvedTo: findEventToken(text)?.label, method: 'words tagged as an event of this class or category of the event ontology' });
+        case 'keyword':
+          if (search.language && !isPattern) {
+            const code = languageCode(text);
+            return void note({ resolvedTo: `${code} (${languageName(code)})`, method: 'language of the document (ISO 639-3 code in the index); a document can have several' });
+          }
+          if (search.separator) return void note({ resolvedTo: settlementParts(text).join(' | '), method: 'place of writing by name (any case); a document sent from more than one settlement ("Batavia,Surat") is found by each of them' });
+          return;
+        default:
       }
     }),
   );
-  return notes;
+  return { tree, resolved, resolutions };
+}
+
+// --- A record by its links, or by its names as well ---------------------------------------
+
+/**
+ * How a record that is given by id is found in the text: by the mentions that the data links to
+ * it (what the portal does for a picked record), or also by its names. The first relies on the
+ * automatic linking of Globalise; the second also finds mentions that were not linked, and
+ * homonyms. The user chooses: the tools report both.
+ */
+export type RecordMatching = 'links' | 'links_and_names';
+
+export interface RecordNames {
+  field: string;
+  /** The key of the record: person:Person_26454. */
+  id: string;
+  label: string;
+  /** The names of the record in the reference data. */
+  recorded: string[];
+  /** The spellings that the text links to the record, most frequent first: its variants as they are written. */
+  linkedSpellings: string[];
+}
+
+const MAX_SPELLINGS = 25;
+const SPELLING_SAMPLE = 100;
+const spellingKey = (name: string) => name.replace(/\s+/g, ' ').trim().toLowerCase();
+const letters = (name: string) => (name.match(/\p{L}/gu) ?? []).length;
+
+/** Whether a field takes a record that can also be searched by name: a person, place, ship, organisation or polity. */
+const namedRecord = (search: FieldSearch): IndexKey | null =>
+  (search.by === 'mention' && search.link && !search.linkedInClasses) || search.by === 'link' ? (recordOf(search)?.index ?? null) : null;
+
+/**
+ * The names to search a record by: those of its record, and the spellings that the text links to
+ * it in a random sample of its documents (a spelling that is linked once only is left out: it is
+ * as likely a wrong link as a variant).
+ */
+async function namesOfRecord(field: string, id: string, label: string, index: IndexKey): Promise<RecordNames> {
+  const linked = linkedQuery(parseId(id)?.kind ?? 'document', localId(id));
+  const [recorded, sample] = await Promise.all([
+    variantsFor(index, localId(id)).catch(() => [label]),
+    linked ? countEstimate(linked, SPELLING_SAMPLE, SPELLING_SAMPLE).catch(() => null) : null,
+  ]);
+  const names = recorded.filter((name) => letters(name) >= 3 && !/ Identified by /.test(name));
+  const known = new Set(names.map(spellingKey));
+  const spellings = [...(sample?.tally.bySurface ?? [])]
+    .filter(([spelling, count]) => count > 1 && letters(spelling) >= 4 && !known.has(spellingKey(spelling)))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_SPELLINGS)
+    .map(([spelling]) => spelling);
+  return { field, id, label, recorded: names, linkedSpellings: spellings };
+}
+
+/** The names of every record that a query picks by id, by the key of its value in the query. */
+export async function recordNames(tree: Node | null): Promise<Map<string, RecordNames>> {
+  const out = new Map<string, RecordNames>();
+  await Promise.all(
+    leaves(tree).map(async ({ node }) => {
+      const index = node.type === 'entity' ? namedRecord(fieldOf(node.field).search) : null;
+      if (node.type !== 'entity' || !index || out.has(lookupKey(node.field, node))) return;
+      out.set(lookupKey(node.field, node), await namesOfRecord(node.field, node.id, node.label, index));
+    }),
+  );
+  return out;
+}
+
+/**
+ * The query with every picked record also searched by its names: the pill, or any of the names
+ * as words inside a tagged name of its kind (`person:(@{…} OR "hendrick zwaardecroon" OR …)`). A
+ * polity has no class of its own in the text: its names are searched as an organisation or a place.
+ */
+export function withNames(tree: Node, names: Map<string, RecordNames>): Node {
+  const anyOf = (clauses: Node[]): Node => (clauses.length === 1 ? clauses[0] : { type: 'or', clauses });
+  return (
+    rewrite(tree, (node, field) => {
+      const found = node.type === 'entity' ? names.get(lookupKey(node.field, node)) : undefined;
+      if (node.type !== 'entity' || !found) return node;
+      const phrases = [...found.recorded, ...found.linkedSpellings].map((value): Node => ({ type: 'phrase', value }));
+      if (!phrases.length) return node;
+      if (fieldOf(node.field).search.by === 'mention') {
+        return field === null ? { type: 'field', field: node.field, clause: anyOf([node, ...phrases]) } : anyOf([node, ...phrases]);
+      }
+      // Between the brackets of polity:( … ) there is no place for a name as words.
+      if (field !== null) return node;
+      return anyOf([node, { type: 'field', field: 'organisation', clause: anyOf(phrases) }, { type: 'field', field: 'place', clause: anyOf(phrases) }]);
+    }) ?? tree
+  );
 }

@@ -14,34 +14,20 @@ export class UpstreamError extends Error {
   }
 }
 
-/** A request body that the search server would refuse, even gzipped: not sent. */
-export class RequestTooLargeError extends UpstreamError {
-  constructor(bytes: number, url: string) {
-    super(
-      `This search is too large for the Globalise search server (${bytes} bytes gzipped; it takes about ${config.maxRequestBytes}). Use a narrower concept or region, or fewer words or spelling variants.`,
-      413,
-      url,
-    );
-  }
-}
-
-// Bodies up to this size are sent as they are; larger ones gzipped, which the server accepts.
+// Bodies up to this size are sent as they are; larger ones gzipped, which the search server accepts.
 const PLAIN_BODY_BYTES = 4_000;
 
 /**
- * The body as it is sent: as it is when small, otherwise gzipped (the search server takes about
- * 10 KB, and many ids zip to less than half). Throws for a body that is still too large.
+ * The body as it is sent: as it is when small, otherwise gzipped (a search with thousands of ids
+ * zips to less than half). The search server takes 1 MB; a body that is still larger is not sent.
  */
 export function encodeBody(body: string, url = ''): { body: string | Uint8Array<ArrayBuffer>; gzipped: boolean } {
   if (Buffer.byteLength(body) <= PLAIN_BODY_BYTES) return { body, gzipped: false };
   const zipped = gzipSync(body);
-  if (zipped.byteLength > config.maxRequestBytes) throw new RequestTooLargeError(zipped.byteLength, url);
+  if (zipped.byteLength > config.maxRequestBytes) {
+    throw new UpstreamError(`This search is too large for the Globalise search server (${zipped.byteLength} bytes gzipped; it takes ${config.maxRequestBytes}). Use a narrower concept or region, or fewer words.`, 413, url);
+  }
   return { body: new Uint8Array(zipped), gzipped: true };
-}
-
-/** Whether a body fits within what the search server takes (gzipped when large). */
-export function bodyFits(body: string): boolean {
-  return Buffer.byteLength(body) <= PLAIN_BODY_BYTES || gzipSync(body).byteLength <= config.maxRequestBytes;
 }
 
 const upstream = new Semaphore(config.maxConcurrentUpstream);
@@ -57,6 +43,8 @@ interface FetchJsonOptions {
   /** Skip the response cache (POST requests are cached by body unless this is set). */
   noCache?: boolean;
   maxBytes?: number;
+  /** Wait at most this long, where a search should not wait for a service (default: config.requestTimeoutMs). */
+  timeoutMs?: number;
 }
 
 /**
@@ -89,7 +77,7 @@ async function doFetch<T>(url: string, method: string, options: FetchJsonOptions
       headers,
       body: encoded?.body,
       redirect: 'follow',
-      signal: AbortSignal.timeout(config.requestTimeoutMs),
+      signal: AbortSignal.timeout(options.timeoutMs ?? config.requestTimeoutMs),
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

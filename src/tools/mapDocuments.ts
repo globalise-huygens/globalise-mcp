@@ -60,7 +60,7 @@ export function registerMapDocuments(server: McpServer) {
       ]);
 
       const rows = [...counts.entries()].map(([id, documents]) => ({ node: graph.nodes.get(id)!, documents })).sort((a, b) => b.documents - a.documents);
-      const searched = new Set(built.chips.flatMap((c) => (c.fieldKey === 'within' ? (c.ids ?? []) : c.fieldKey === 'place' && c.id ? [c.id] : [])));
+      const searched = built.searchedPlaces;
       const describe = ({ node, documents }: { node: PlaceNode; documents: number }) => ({
         id: node.id,
         label: node.label,
@@ -90,6 +90,9 @@ export function registerMapDocuments(server: McpServer) {
         filters,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
+        ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+        ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+        ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         place_data_explanation: placeDataExplanation(true),
         how_to_read:
@@ -144,6 +147,9 @@ async function placesOfWriting(args: Args) {
     filters,
     search_on_globalise_nl: built.portal,
     query_interpretation: built.resolutions,
+    ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+    ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+    ...(built.referenceData ? { reference_data: built.referenceData } : {}),
     how_to_read:
       'Each point is a settlement that matching documents were sent from (the settlement field, by name); documents = matching documents sent from it (a document from several settlements counts at each); per_1000_corpus_documents = documents / all documents sent from it × 1000. The point is the place record that the records of its documents name as where they were made. Documents without a place of writing are not on the map (about a third of the corpus).',
     provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`, PLACE_SOURCE], [...built.caveats, CAVEATS.documents, CAVEATS.coverage], [graph.indexVersion, await indexVersion('documents')]),

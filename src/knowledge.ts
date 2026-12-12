@@ -8,6 +8,7 @@
 // gaps) are this server's own and are marked as such.
 
 import { config } from './config.ts';
+import { EVENT_CATEGORIES, EVENT_TYPES } from './globalise/documentFields.ts';
 
 // Pages of the Globalise website, relative to config.websiteBase.
 // TODO: the website is not live yet; these are the source files on GitHub. When it goes live, set
@@ -44,16 +45,19 @@ The research portal (scan and transcription viewer, object cards) is at ${config
 The search indices behind this server are work in progress; fields are being added.
 
 ## Tools
-- search_documents: full-text + structured search in the annotated transcriptions, and in the
-  English machine translation with translation:( … ) (snippets of both, each translation snippet
-  with its scan); filters for date, place of writing, language, document type, inventory.
+- search_documents: full-text + structured search in the annotated transcriptions, with the query
+  language of the search page of the portal: persons, places, ships, organisations and polities by
+  id (the mentions linked to that record) or by name, occupations, commodities and other thesaurus
+  concepts, events, words near each other; and in the English machine translation with
+  translation:( … ) (snippets of both, each translation snippet with its scan); filters for date,
+  place of writing, language, document type, inventory.
 - analyze_distribution: how a result set is spread over time, settlements, languages, places mentioned,
-  document types, professions and archive series, compared with the whole corpus (to correct for coverage bias).
+  document types and archive series, compared with the whole corpus (to correct for coverage bias).
 - count_mentions: how often the search terms occur in total (not how many documents), with the
   spellings matched, mentions per decade normalised by corpus size, and the top documents.
 - corpus_statistics: live overview figures of the whole dataset (documents, scans, reference records,
-  tagged and linked annotations, languages, places of writing, translations), the kinds of tokens
-  in the annotated text (annotation_tokens), and what cannot be counted yet.
+  tagged and linked mentions, languages, places of writing, translations), optionally documents per
+  class of what is tagged and per event class, and what cannot be counted yet.
 - search_reference_data: find persons, places, ships, organisations, polities, thesaurus concepts
   and currency/unit conversions, by name and/or by classification, place (records linked to a
   place or anything within it) and period.
@@ -80,6 +84,13 @@ The search indices behind this server are work in progress; fields are being add
   original.
 - Every search tool also returns search_on_globalise_nl: the same search as a link to the search
   page of the portal, to give to the user.
+- Reference data as context: the search tools return reference_data, what Globalise records about
+  the persons, places, ships, organisations, polities and concepts of a search (the definition of
+  a concept with its source, names, dates, types), each with object_card_url: the page where the
+  user reads the rest. Use it to explain, and link to it.
+- Two choices are the user's: match_records (a record by the links of Globalise only, or by its
+  names as well) and spelling_variants (plain words as written, or with their spelling variants
+  as the portal searches them). The answers say what each finds.
 - globalise_about: this documentation (topics: overview, data_model, limitations, query_syntax, workflow).
 
 ## Documentation for the user
@@ -114,29 +125,47 @@ ARCHIVE (NL-HaNA 1.04.02, VOC)
              of the whole document (translation), title, dateBegin/dateEnd, settlement (place of
              writing by name; "Batavia,Surat" for a document sent from two), language (ISO 639-3
              codes, a document can have several), inventoryNumber, archive hierarchy (eadIdPaths),
-             document types (documentTypeIdPaths, for most documents). professionIdPaths is empty.
+             document types (documentTypeIdPaths, for most documents).
 
-TEXT ANNOTATIONS (inside annotatedText): tokens on every tagged WORD
- - ner:<type> for things: Person, Place, Group, HumanMadeObject (ships, objects), PersistentItem,
-   Dimension (quantities/money), TimeSpan (dates). event:<type> for the 28 event/state types (Voyage,
-   Move, Payment, Attack, CorrespondenceEvent, PhysicalLocativeStatus, SocialRelationStatus, ...),
-   an earlier version of the event ontology, grouped in its seven categories (Movement & transport;
-   Possession, trade, finances; Communication & meetings; Relations, employment, leadership;
-   Coercion, control, punishment; Conflict & violence; Improvement & deterioration). Not yet the 75
-   event classes of the typology, nor the 15 entity classes (commodity, ship type, ...): those are in
-   the annotation pages of the scans only. A newer index is announced with more tokens per word;
-   corpus_statistics with annotation_tokens=true lists what the text has now.
- - Every word of a name carries the tokens itself ("[Kaap](ner:Place) [de](ner:Place) ..."): where
-   a name starts and ends is not recorded. The tools join neighbouring words with the same tags
-   into one mention, so two names of the same kind written right after each other become one.
- - Entity types describe the form of the words, not what they refer to: a place name is tagged as
-   a place even when, in context, it stands for a ruler or a state.
- - placeId → PLACE record (place-objects). Most place mentions carry a link (corpus_statistics gives
-   the current figures), but links are automatic: adjectives ("Portugese") and misread words can be
-   linked, and the linked record is not always the intended place.
- - personId → a THESAURUS concept for the person's ROLE/PROFESSION at that spot (e.g. koopman),
-   NOT a person record. Named persons, ships, organisations and polities are NOT linked by id in
-   the text yet; they can only be found by matching their recorded spellings.
+TEXT ANNOTATIONS (inside annotatedText): every tagged WORD says what it is, and what it is linked to
+ - The class of a thing (15 classes), with the field that searches it:
+     per_name   the name of a person                 person:
+     prf        an occupation, rank or title         profession:
+     per_attr   another attribute of a person (form of address, gender, family relationship)  attribute:
+     eth_rel    an ethno-religious appellation (the Company's terms, not people's own)        identity:
+     status     a civic status (vrijburger, slaaf)   status:
+     loc_name   the name of a place                  place:
+     loc_adj    a word derived from a place name (Javaan, Engels, Bataviase)                 origin:
+     org        an organisation (polities are tagged as organisations or places)            organisation:
+     ship       the name of a ship                   ship:
+     ship_type  a type of ship                       shiptype:
+     cmty_name, cmty_qual  a commodity, a quality of it (witte, rouwe)                       commodity:
+     cmty_quant a quantity of a commodity, doc a document that is mentioned (document:), date a date
+   Each class belongs to one of seven broad types (Person, Place, Group, HumanMadeObject,
+   PersistentItem, Dimension, TimeSpan).
+ - Links: where the data knows what a word refers to, the word carries the id of a RECORD
+   (place → place-objects, person → person-objects, ship, group = organisation, polity) or of a
+   THESAURUS concept (occupations, statuses, commodities, ship types, document kinds, ...). A search
+   by id finds exactly these linked words, in any spelling. How much is linked differs: nearly every
+   document has a linked place, about three in four a linked person, one in four a linked ship;
+   organisations (only the Company and the Heren XVII, in a small part of their mentions) and
+   polities are hardly linked. corpus_statistics gives the current figures.
+ - Events: a word that expresses an event carries its class in the event ontology (75 classes: 57
+   dynamic events such as Arriving, Buying, Attacking, and 18 static ones such as Being at a place,
+   Having in possession) and the category of that class (seven: Movement & transport; Possession,
+   trade, finances; Communication & meetings; Relations, employment, leadership; Coercion, control,
+   punishment; Conflict & violence; Improvement & deterioration). The participants of an event are
+   not in the index. globalise_about topic query_syntax lists the classes.
+ - Every word of a name carries the tokens itself: where a name starts and ends is not recorded.
+   The tools join neighbouring words with the same tags into one mention, so two names of the same
+   kind written right after each other become one. In text shown "inline" a mention is
+   [words]{class links}: [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>},
+   [gearriveert]{Arriving}; pass the ids to get_record. Each key (person:Person_26312,
+   thesaurus:<id>) is also the end of the address of the record's page: see PORTAL LINKS.
+ - Classes describe the form of the words, not what they refer to: a place name is tagged as a
+   place even when, in context, it stands for a ruler or a state.
+ - Links are automatic: adjectives and misread words are linked too, the linked record is not
+   always the intended one, and a mention without a link is found by its words only.
 
 REFERENCE DATA (each has a persistent URI <data>/<kind>:<id> resolving to JSON-LD; each kind has
 an object index: person-objects, place-objects, ship-objects, organization-objects, polity-objects,
@@ -182,7 +211,7 @@ PLACES: HOW THEY RELATE (explore_places shows all of this for one place or regio
    matched as "the text mentions any of these place ids". Coordinates are points, so a box or
    radius includes a kingdom or island only if its single point falls inside.
 
-PORTAL LINKS (tools return them as viewer_url; do not build them yourself)
+PORTAL LINKS (tools return them; do not build viewer and search links yourself)
  - Scan:        ${config.portalBase}/hdl:20.500.14722/inventory:<inventory>/<page>
                 (e.g. scan NL-HaNA_1.04.02_1053_0002 → inventory:1053/0002).
                 With ?annotation=<annotation id> the viewer highlights that mention on the scan
@@ -197,7 +226,13 @@ PORTAL LINKS (tools return them as viewer_url; do not build them yourself)
                 person or concept is a pill, written @{field|<kind>:<id>|label} with each part
                 percent-encoded (e.g. @{profession|thesaurus%3Aa9c41960-…|ship%20carpenter}).
                 Every search tool returns its search as search_on_globalise_nl (url, query, markdown).
- - Object card: ${config.portalBase}/object-card/?uri=<record uri>
+ - Object card: ${config.portalBase}/object-card/?uri=<data>/<kind>:<id>
+                the page of a record or concept: the definition of a concept with its source,
+                the names, dates, types and sources of a person, place, ship, organisation or
+                polity. kind is place, person, ship, group (organisation), polity, thesaurus
+                (concept) or conversion. The tools give it as object_card_url for the records an
+                answer is about; for any other id you may build it from this pattern. Link the
+                user to it whenever you name a record or explain a concept.
  (<data> = ${config.dataBase})
 
 More:
@@ -236,7 +271,7 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
 - The text recognition cannot read non-Latin scripts: pages in e.g. Chinese, Persian or Sinhala
   script appear as strings of seemingly random characters and cannot be searched for their content.
 - Languages were identified automatically per page and cautiously, so non-Dutch pages are
-  undercounted. Language is not a search field in this server.
+  undercounted. The index has the languages of each document (language:French), not of each page.
 
 ## Transcriptions
 - All transcriptions are automatic (HTR) and uncorrected. Expect misread characters, split/merged
@@ -272,14 +307,22 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   present a tag as an established fact.
 - Event detection was one of the hardest tasks: events are described in many ways and often only
   implied. Treat event tags with particular care.
-- Current index (this server): most place mentions are linked to a place record (placeId), but the
-  linking is automatic: demonyms/adjectives and HTR misreadings are linked too, and a link can point
-  to the wrong place. Check links on the scan before relying on them.
-  Person mentions carry a role concept (personId), not the identity of the person. Named persons,
-  ships, organisations and polities are matched by spelling only: homonyms (e.g. ships named after
-  common words, or several ships with the same name) produce false hits, unrecorded spellings
-  produce misses. The "corpus mentions" annotation collections attached to reference records are
-  incomplete; prefer search_documents with the entity id for coverage.
+- Current index (this server): a word is linked to a record or concept where the data knows what
+  it refers to, and that linking is automatic: demonyms/adjectives and HTR misreadings are linked
+  too, and a link can point to the wrong place, person or ship. Check links on the scan before
+  relying on them.
+  A search by id (place:GLOB2_937, person:Person_26454, entities=[…]) finds the mentions that are
+  linked to that record and nothing else: a mention that was not linked is missed. Much is not
+  linked: about one document in four has no linked person, most have no linked ship, and
+  organisations and polities are hardly linked at all (search those by name).
+  A search by name (person:swaardecroon) finds that spelling inside a tagged name, whoever is
+  meant: homonyms produce false hits, other spellings are missed.
+  Which of the two to rely on is the user's choice. Every search with a record id reports both in
+  record_matching: the documents found by the links alone (match_records="links", the default)
+  and with the names and linked spellings of the record as well ("links_and_names"). Tell the
+  user both numbers and ask which they want; say which one each finding rests on.
+  The "corpus mentions" annotation collections attached to reference records are incomplete;
+  prefer search_documents with the id for coverage.
 
 ## Places and regions (current index, this server)
 - Place coordinates are single points, sometimes approximate (the record says how certain); there
@@ -319,11 +362,18 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   of a long translation are marked only in its first million characters. A hit in the translation
   is not a reading of the source: find the Dutch passage and quote that. Pages without a
   translation, and any translation or summary you make yourself, are your own and unchecked: say so.
-- Document-level professions are not in the current index; profession: and concept: search the
-  role concepts on person words, with the concepts below the one asked for (a very large group keeps
-  its most used concepts only: query_interpretation says how many were left out).
+- profession:, status:, identity:, attribute:, commodity:, shiptype:, document: and concept: find
+  the words linked to a thesaurus concept or to any concept below it (query_interpretation says
+  which concepts); a typed value also finds the word itself in a mention of that class.
+- A plain word is searched as it is written, unless spelling_variants=true: then also in its
+  spelling variants, as the search page of the portal does (kweepeer: a historical lexicon and
+  word embeddings of the corpus). The answer lists the variants and the documents found with and
+  without them. Variants are suggestions: they find more, and also inflections and other words.
+  You can also add variants yourself with OR, wildcards or ~1. Which to use is the user's choice.
+- For words near each other, ( … )~N, and for NOT IN, a document counts when the text has such a
+  place; count_mentions then counts the words of those matches, not every occurrence of each term.
 - The indices are work in progress and are rebuilt periodically; cite the index version that the
-  tools report (e.g. annotated-documents.2026.12.09) together with document/scan ids.
+  tools report (e.g. annotated-documents.2026.12.10) together with document/scan ids.
 
 ## Interpretation, and your own role
 - A search result is a fragment of a larger document, shaped by its type, author and purpose. Read
@@ -337,59 +387,105 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
 
 export const QUERY_SYNTAX = `# Query syntax (search_documents "query")
 
-Free text (searched in the transcription, case-insensitive):
-  peper                     a word
-  "Coromandel kust"         an exact phrase
-  timmer*  sl?ven           wildcards
-  timmerman~1               fuzzy (edit distance 1; ~ alone = automatic)
-  peper AND NOT foelie      boolean: AND (optional), OR, NOT, parentheses
-  (amsterdam timmerman)~5   proximity: all items within 5 words, any order
+The query language is that of the search page of the portal (${config.portalBase}/search), so a query
+finds here what it finds there, and search_on_globalise_nl is the query as it was searched. Two
+differences: the portal always searches the spelling variants of a plain word (here: the parameter
+spelling_variants=true), and it has no regions (within:, region).
 
-Fields (can also be combined inside proximity groups):
-  place:GLOB2_937           a place by id: every spelling tagged with that place
-  place:Amster*             spelling tagged as a Place (no id; misses other spellings)
-  within:NEW_ADMIN_1076     any place in a region: the place and everything recorded as part of
-  within:"Kerala"           it (at any depth, following overlapping places); by id or name.
-                            Boxes and radii: use the region parameter (see below).
-  person:Person_100901      a named person: all recorded spellings (by name, no id in text)
-  person:"Jan Pietersz"     a literal name
-  ship:gzm_ship0511         a ship by record id (all names); organisation:ORG_x; polity:Polity_x
-  role:koopman              a person mention tagged with this role concept (label or uuid)
-  profession:<label|uuid>   a person mention tagged with this occupation or any below it
-                            (profession:"military occupations": 306 concepts)
-  concept:<uuid>            any use of a thesaurus concept (and those below it): role tags,
-                            document types
-  annotation:Payment        a tag type: Person, Place, Voyage, Attack, Payment, Dimension, ...
-  annotation:Betaling       an event type by its English or Dutch label
-  annotation:"Conflict & violence"   an event category: any of its event types (event: = annotation:)
-  annotation:placeId:GLOB2_*         a token as the index writes it (any key, also the keys of a
-                            newer index; case matters; wildcards allowed)
-  documenttype:<label|uuid> e.g. documenttype:letter (narrower types included)
-  title:<words>             words in the document title
-  settlement:Batavia        place of writing (exact; wildcards allowed); also finds documents
-                            sent from several settlements ("Batavia,Surat")
-  language:French           language of the document, by English name or code (fra)
-  archive:<words>           a series/section of the archive description
-  inventory:1968            inventory number (wildcards allowed)
-  year:1685  year:1680-1690 documents whose date range overlaps
+Words (searched in the transcription, without regard to capitals):
+  peper                     a word, as written; with spelling_variants=true also its variants
+  "Coromandel kust"         an exact phrase;  "paard zadel"~5  the words loosely, up to 5 out of place
+  timmer*  sl?ven  *paard*  wildcards: * any letters, ? one letter
+  timmerman~1               words that differ one letter (~2 two, the most)
+  /paa?rd(en)?/             a regular expression
+  paard zadel               both words (AND may be written);  paard OR ezel;  paard NOT zadel
+  (paard zadel)~5           both within 5 words of each other, in any order
+  The operators are written in capitals and bind, from tight to loose: NOT, NOT IN, AND, OR, and
+  then the space between terms. So  paard OR ezel zadel  is  (paard OR ezel) AND zadel.
+  A word with a hyphen or another sign (gouverneur-generaal) is its parts next to each other.
+  A word before a colon that is no field (Comp:s) is searched as text.
+
+What the text tags: field:value, field:"more words", field:(a OR b), field:* (any)
+  A NAME finds its words inside a tagged name, linked or not, in that spelling only. An ID finds
+  every mention that the text links to that record, in any spelling, and nothing else (the same as
+  picking a suggestion in the portal). Get ids from search_reference_data.
+  With the parameter match_records="links_and_names" an ID is also searched by the names of its
+  record and by the spellings that the text links to it elsewhere, as words in a tagged name: it
+  then also finds mentions that were not linked, and homonyms. record_matching in the answer gives
+  the number of documents for both ways and the names used: the user chooses (ask them).
+  person:swaardecroon        the word in a tagged name of a person
+  person:"Jan Pietersz"      the words next to each other, each tagged;  person:(jan pietersz)  both, anywhere
+  person:Person_26454        every mention linked to this person (Zwaardecroon, Swaerdekroon, ...)
+  place:batavia              the word in a tagged place name
+  place:GLOB2_894            every mention linked to this place: its names and the words derived from them
+  origin:javaan              a word derived from a place name (a people, where goods are from);
+  origin:GLOB_828            such words linked to this place (Javaan, Javanen, Javaans)
+  ship:mijdrecht  ship:gzm_ship0511          a ship by name, or by id
+  organisation:compagnie  organisation:ORG_1  an organisation by name, or by id (few mentions are
+                             linked to an organisation: search by name)
+  polity:Mataram  polity:Polity_96           the words linked to a polity: every polity with that name
+                             (or a ruler of that name), or one by id. Few are linked; the name as
+                             words is organisation:Mataram or place:Mataram
+  profession:koopman         an occupation, rank or title: the concept with that label and every
+  profession:"military occupations"  concept below it, where a word is linked to one; and the word
+                             itself in a tagged occupation. Also by concept id (profession:<uuid>)
+  status:slaaf  identity:moor  attribute:weduwe   a status, an ethno-religious appellation (the
+                             Company's terms), another attribute of a person; as profession:
+  commodity:nagelen  shiptype:jacht  document:instructie   a commodity (also its quality: witte), a
+                             type of ship, a document that the text mentions; as profession:
+  concept:<label|uuid>       a word linked to this thesaurus concept or one below it, whatever its class
+  event:Arriving             an event: a class of the event ontology or one of its categories, by
+  event:aankomst             name or by English or Dutch label
+  event:"Conflict & violence"
+  person:*  ship:*  event:*  any tagged name of a person, any ship name, any event (not polity:*,
+                             concept:*: these have no class of their own)
+  batavia NOT IN place       a word where it is not tagged as a place (any field above but
+                             concept: and polity:)
+  (place:GLOB2_894 event:Arriving)~5   mentions near each other: these fields work inside ( … )~N
+  within:NEW_ADMIN_1076      NOT IN THE PORTAL: any place in a region: the place and everything
+  within:"Kerala"            recorded as part of it (at any depth, following overlapping places);
+                             by id or name. Boxes and radii: the region parameter (see below).
+
+Event classes (event:), per category; the second line of each are the static events:
+${(Object.keys(EVENT_CATEGORIES) as Array<keyof typeof EVENT_CATEGORIES>)
+  .map((key) => {
+    const of = (isState: boolean) => EVENT_TYPES.filter((e) => e.category === key && e.isState === isState).map((e) => e.label).join(', ');
+    return `  ${EVENT_CATEGORIES[key].label}: ${of(false)}${of(true) ? `\n    static: ${of(true)}` : ''}`;
+  })
+  .join('\n')}
+
+The document as a whole (not inside ( … )~N or next to NOT IN):
+  title:missive              words in the title
+  year:1685  year:1680-1690  documents whose dates overlap
+  doctype:letter             the type of the document, with the types below it (label or uuid)
+  archive:"kamer zeeland"    these letters anywhere in the description of its part of the archive
+  inventory:1968             inventory number (wildcards allowed)
+  settlement:Batavia         place of writing (any case; wildcards allowed); also finds documents
+                             sent from several settlements;  settlement:(Ternate OR Ambon)
+  language:French            language of the document, by English name or code (fra)
+  settlement:*  doctype:*    documents that have one
 
 English translation (machine translation of the whole document; no annotations):
   translation:(pepper cloves)          words in the translation (the rest of the query is
   translation:((pepper cloves)~5)      searched in the Dutch transcription); words, "phrases",
   translation:"spice trade"            wildcards, OR, NOT and ( … )~N work inside, fields do not.
-  amsterdam translation:(amsterdam)    a word in both texts
+  translation:*                        documents that have a translation
   Searched as written: no stemming (pepper* for peppers). Results show translation_snippets
   with the scan each is on; quote the Dutch, not the translation.
 
 Examples:
   (place:GLOB2_937 timmerman)~10
-  annotation:Attack settlement:Ceylon year:1650-1660
+  event:Attacking settlement:Ceylon year:1650-1660
   doctype:letter settlement:Ternate slav*
   translation:((pepper cloves)~5) place:GLOB2_894
-  (role:slaaf "verkocht")~8
-  (within:"Kerala" peper)~10      pepper near any place in Kerala
+  (status:slaaf event:Selling)~8          a slave near a sale
+  (person:Person_26454 event:Arriving)~10  an arrival near a mention of this person
+  (within:"Kerala" commodity:peper)~10     pepper near any place in Kerala
 
-Region parameter (search_documents, analyze_distribution, count_mentions):
+A query that can't be searched (a bracket that is not closed, an unknown event class, a field
+that is not marked in the text inside ( … )~N) is refused with what to write instead.
+
+Region parameter (search_documents, analyze_distribution, count_mentions, map_documents):
   region={"within": "GLOB_405"}                          inside a place (as within:)
   region={"near": "GLOB2_894", "radius_km": 50}          around a place (or "near": "-6.13,106.82")
   region={"bbox": {"south": -9, "west": 105, "north": -5, "east": 115}}   a box (Java)
@@ -406,8 +502,8 @@ repeat your route through the archives:
  - The route: which tools you called, in what order, and why (e.g. resolved "Cochin" to place
    GLOB2_… with search_reference_data → analyze_distribution by decade → search_documents →
    get_document on the top hits → get_scan to verify the quotes).
- - The exact search terms and filters of every search, verbatim as sent (query strings, entity
-   ids, roles, years, settlements, inventories, document types), including the spelling variants
+ - The exact search terms and filters of every search, verbatim as sent (query strings, ids of
+   records and concepts, years, settlements, inventories, document types), including the spelling variants
    you tried and the searches that found nothing or were dropped.
  - Which hits you actually read and which you only saw as snippets or counts; how many results
    there were and how many you looked at.
@@ -476,9 +572,15 @@ export const WORKFLOW = `# Research workflow
 
 1. Clarify the question; translate key terms into period Dutch, with spelling variants
    (e.g. peper/peeper, slaaf/slaven/slaeven, Coromandel/Choromandel/Cormandel).
-2. Resolve entities first with search_reference_data (place ids, person/ship records, thesaurus
-   concepts; browse_concepts shows the concept hierarchy), then search documents by id where
-   possible; it is more complete than spelling. For a region rather than one place (a coast, an
+2. Resolve entities first with search_reference_data (ids of places, persons, ships, thesaurus
+   concepts; browse_concepts shows the concept hierarchy), then search documents by id: that finds
+   every spelling that the text links to the record. Not every mention is linked (persons in part,
+   organisations and polities hardly). So ask the user, the first time a search uses the id of a
+   person, place, ship, organisation or polity: rely on the links of Globalise only
+   (match_records="links"), or include mentions by name and spelling as well
+   ("links_and_names")? Give them the two document counts from record_matching and say what each
+   finds and misses; keep to their choice, and say in the answer which was used. For a region
+   rather than one place (a coast, an
    island group, a modern province, the area around a port), check it with explore_places and pass
    it as region; one place id finds only mentions linked to that exact record. For questions about groups of people as the
    Company classified them, analyze_persons counts the person records.
@@ -486,6 +588,12 @@ export const WORKFLOW = `# Research workflow
    count_mentions (occurrences); always look at corpus-normalised figures, not only raw counts.
 4. Read: get_document for the text around hits (use the inline format to see tags), and follow
    linked records with get_record.
+   Use the reference data for context: say what Globalise records about the persons, places,
+   ships, organisations and concepts that matter to the answer (reference_data in the search
+   answers; get_record, browse_concepts and search_reference_data for more), give the definition
+   of a concept the user may not know, with its source, and link each to its page
+   (object_card_url), so the user can read the definition, names, dates and sources there. Keep
+   it apart from what the documents say: the reference data is compiled by the project.
    When the user asks where something happened or wants a map or globe, use map_documents with
    the same filters (it opens an interactive map where the client supports it; otherwise draw one
    from the returned coordinates and say what the points mean).
@@ -535,7 +643,17 @@ how certain each finding is and why (checked on the scan, transcription only, sn
 interpretation), what is ambiguous, unclear or could not be established, and what tools reported as
 guessed, capped or unresolved; never present a guess as a reading of the sources. English translations
 (get_scan, get_document) are unchecked machine translations by a language model: say so, quote the Dutch;
-they can be searched with translation:( … ), but a hit there is not a reading of the source. Answer from
+they can be searched with translation:( … ), but a hit there is not a reading of the source. When a search
+uses the id of a person, place, ship, organisation or polity, it is the user's choice whether to rely on the
+links of Globalise only (match_records "links") or to include mentions by name and spelling as well
+("links_and_names"): give them both document counts from record_matching, ask which they want unless they
+already chose, and say which one your findings rest on. Whether plain words are searched as written or
+with their spelling variants (spelling_variants) is the user's choice too: say which was used. Use the
+reference data for context: say what it records about the persons, places, ships, organisations and
+concepts that matter to your answer (reference_data in search answers, get_record, browse_concepts), give
+the definition of a concept with its source, and link every record or concept you name to its page
+(object_card_url, or the pattern in globalise_about data_model), where the user finds the definition,
+names, dates and sources. Answer from
 what the tools return, not from your own knowledge: use that only to search well or give minimal context,
 and whenever you do, mark it explicitly as not coming from the archives (e.g. a separate "Not from the
 archives" section); if the archives do not answer the question, say so. Whenever a search involves places or regions, tell the user which places and mentions it took into account and which it did not, and the place-data limitations, from the tool's place_search_explanation. In every substantive answer, state the limitations that apply
