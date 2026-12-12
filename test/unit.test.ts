@@ -588,7 +588,7 @@ describe('reference data as context', () => {
 
   it('gives the page of a record', () => {
     expect(recordPage('thesaurus', 'thesaurus:45598da5-1a81-436e-939c-80f064ea0043')).toBe(
-      'https://globalise.nl/object-card/?uri=https%3A%2F%2Fid.globalise.nl%2Fhdl%3A20.500.14722%2Fthesaurus%3A45598da5-1a81-436e-939c-80f064ea0043',
+      'https://globalise.nl/hdl:20.500.14722/thesaurus:45598da5-1a81-436e-939c-80f064ea0043',
     );
   });
 });

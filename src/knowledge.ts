@@ -226,7 +226,7 @@ PORTAL LINKS (tools return them; do not build viewer and search links yourself)
                 person or concept is a pill, written @{field|<kind>:<id>|label} with each part
                 percent-encoded (e.g. @{profession|thesaurus%3Aa9c41960-…|ship%20carpenter}).
                 Every search tool returns its search as search_on_globalise_nl (url, query, markdown).
- - Object card: ${config.portalBase}/object-card/?uri=<data>/<kind>:<id>
+ - Object card: ${config.portalBase}/hdl:20.500.14722/<kind>:<id>
                 the page of a record or concept: the definition of a concept with its source,
                 the names, dates, types and sources of a person, place, ship, organisation or
                 polity. kind is place, person, ship, group (organisation), polity, thesaurus

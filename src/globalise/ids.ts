@@ -195,8 +195,11 @@ export function viewerUrlForDocument(documentId: string, highlight?: ViewerHighl
   return `${path}?${new URLSearchParams({ q: highlight.q, snippet: highlight.snippet })}`;
 }
 
-/** The portal's object card for any reference record (person, place, ship, concept, ...). */
-export const objectCardUrl = (uri: string): string => `${config.portalBase}/object-card/?${new URLSearchParams({ uri })}`;
+/**
+ * The portal's object card for any reference record (person, place, ship, concept, ...): the
+ * address of the record with the portal as host (createObjectCardPath in the portal).
+ */
+export const objectCardUrl = (uri: string): string => `${config.portalBase}/hdl:20.500.14722/${uri.slice(uri.lastIndexOf('/') + 1)}`;
 
 /** IIIF Image API URL for a scaled version or a region of an image service. */
 export function iiifImageUrl(serviceId: string, options: { region?: string; width?: number } = {}): string {

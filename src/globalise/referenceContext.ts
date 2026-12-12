@@ -19,7 +19,7 @@ import { displayName, INDEX_OF_KIND, recordKey, yearSpan } from './records.ts';
 export const recordPage = (kind: EntityKind, id: string): string => objectCardUrl(uriFor(kind, localId(id)));
 
 /** How to make the page of any record from its key, for the ids that come without a link. */
-export const RECORD_PAGES = `Every record and concept has a page on the portal (the definition of a concept; names, dates, types and sources of a person, place or ship): ${config.portalBase}/object-card/?uri=${config.dataBase}/<kind>:<id>, with kind place, person, ship, group (an organisation), polity, thesaurus (a concept) or conversion, as in the tags of a text (person:Person_26312, thesaurus:<uuid>). Link the user to it when you name one.`;
+export const RECORD_PAGES = `Every record and concept has a page on the portal (the definition of a concept; names, dates, types and sources of a person, place or ship): ${config.portalBase}/hdl:20.500.14722/<kind>:<id> (the address of the record, with the portal as host), with kind place, person, ship, group (an organisation), polity, thesaurus (a concept) or conversion, as in the tags of a text (person:Person_26312, thesaurus:<uuid>). Link the user to it when you name one.`;
 
 const NAMES: Partial<Record<EntityKind, string>> = { thesaurus: 'concept', group: 'organisation' };
 

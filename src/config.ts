@@ -18,7 +18,7 @@ export const config = {
   dataBase: env('GLOBALISE_DATA_BASE', 'https://id.globalise.nl/hdl:20.500.14722'),
   /** Spelling variants of words, as the search page of the portal asks them (src/globalise/variants.ts). */
   kweepeerBase: env('GLOBALISE_KWEEPEER_BASE', 'https://kweepeer.globalise.nl'),
-  /** Research portal: scan viewer (/hdl:20.500.14722/inventory:<inv>/<page>) and object cards (/object-card/). */
+  /** Research portal: scan viewer (/hdl:20.500.14722/inventory:<inv>/<page>) and object cards (/hdl:20.500.14722/<kind>:<id>). */
   portalBase: env('GLOBALISE_PORTAL_BASE', 'https://globalise.nl'),
   /**
    * Globalise website with the documentation (bias & limitations, how the data was produced, ...).

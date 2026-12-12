@@ -82,9 +82,10 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     const records = r.reference_data?.records ?? [];
     const concept = records.find((x: any) => x.kind === 'concept');
     const person = records.find((x: any) => x.kind === 'person');
-    if (!concept?.definition || !/^https:\/\/globalise\.nl\/object-card\/\?uri=/.test(concept.object_card_url ?? '')) return `no definition or page of the concept: ${JSON.stringify(concept)?.slice(0, 300)}`;
+    if (!concept?.definition || !/^https:\/\/globalise\.nl\/hdl:20\.500\.14722\/thesaurus:/.test(concept.object_card_url ?? '')) return `no definition or page of the concept: ${JSON.stringify(concept)?.slice(0, 300)}`;
     if (!person?.years || !person.object_card_url) return `no context of the person: ${JSON.stringify(person)?.slice(0, 300)}`;
     links.add(concept.object_card_url);
+    links.add(person.object_card_url);
     return r.spelling_variants === undefined ? null : 'spelling_variants for a query without plain words';
   }],
   ['search_reference_data', { query: 'koopman', kinds: ['concepts'], limit: 2, count_mentions: false }, (r) => (r.results?.concepts?.some((c: any) => c.definition && c.object_card_url) ? null : 'no definition of a concept')],
@@ -161,5 +162,15 @@ for (const [name, args, check] of calls) {
 
 await client.close();
 if (process.env.SMOKE_LINKS) writeFileSync(process.env.SMOKE_LINKS, [...links].join('\n') + '\n');
+
 console.log(`\n${calls.length - failures}/${calls.length} calls succeeded${calls.some((c) => c[2]) ? ` (${calls.filter((c) => c[2]).length} with checks)` : ''}`);
+
+// Every link collected above is a page of the portal: it must exist there.
+const missing: string[] = [];
+for (const link of links) {
+  const status = await fetch(link, { headers: { 'user-agent': 'globalise-mcp smoke test' } }).then((r) => r.status, () => 0);
+  if (status < 200 || status >= 400) missing.push(`${status} ${link}`);
+}
+console.log(`\n${links.size - missing.length}/${links.size} links to the portal open${missing.length ? `; not found:\n${missing.join('\n')}` : ''}`);
+failures += missing.length;
 process.exit(failures ? 1 : 0);
