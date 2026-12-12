@@ -4,6 +4,7 @@ import { config } from '../config.ts';
 import { anyToken, linkedQuery } from '../globalise/compile.ts';
 import { conceptToken } from '../globalise/documentFields.ts';
 import { conceptsWithBelow, variantsFor } from '../globalise/lookup.ts';
+import { indexSummary } from '../globalise/referenceContext.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
 import { manifestUri, objectCardUrl, parseId, uriFor, viewerUrlForDocument, type EntityKind } from '../globalise/ids.ts';
 import { recordProperty, summariseRecord } from '../globalise/linkedart.ts';
@@ -75,7 +76,7 @@ export function registerGetRecord(server: McpServer) {
         ...summary,
         label: indexNames[0] ?? summary.label,
         names,
-        ...(indexView ? { index_view: indexView } : {}),
+        ...(indexView ? { index_view: (({ label: _label, also_recorded_as: _names, ...view }) => view)(indexView) } : {}),
         ...(usage ? { corpus_usage: usage } : {}),
         ...(place ? { place_context: place } : {}),
         links: {
@@ -172,28 +173,6 @@ async function inventorySummary(inventory: string) {
 }
 
 /** What the object index has of a record: its years, places and classifications, with labels. */
-async function indexSummary(index: NonNullable<(typeof INDEX_OF_KIND)[keyof typeof INDEX_OF_KIND]>, id: string): Promise<Record<string, unknown> | null> {
-  const data = await esSearch<Record<string, any>>(index, { size: 1, query: { ids: { values: [recordKey(index, id)] } } });
-  const s = data.hits.hits[0]?._source;
-  if (!s) return null;
-  const years = yearSpan(s);
-  const conceptFields = Object.keys(s).filter((k) => k !== 'place' && Array.isArray(s[k]) && s[k].some((v: unknown) => typeof v === 'string' && v.startsWith('thesaurus:')));
-  const placeFields = Object.keys(s).filter((k) => Array.isArray(s[k]) && s[k].some((v: unknown) => typeof v === 'string' && /(^|\|)place:/.test(v)));
-  const labels = await conceptLabels(conceptFields.flatMap((f) => wayLeaves(s[f])));
-  const graph = placeFields.length ? await placeGraph().catch(() => null) : null;
-  const out: Record<string, unknown> = {};
-  if (years.from) out.years = years.from === years.to ? `${years.from}` : `${years.from}–${years.to}`;
-  for (const field of conceptFields) out[field] = wayLeaves(s[field]).map((c) => `${labels.get(c) ?? c} (${c})`);
-  for (const field of placeFields) {
-    out[field] = wayLeaves(s[field]).filter((p) => !/^https?:/.test(p)).map((p) => (graph?.nodes.has(p) ? placeName(graph, p) : p));
-  }
-  const geo = (s.place ?? []).filter((p: string) => /^https?:/.test(p));
-  if (geo.length) out.places_elsewhere = geo;
-  for (const field of ['shipOwner', 'polityRuler', 'polityDynasty', 'personPolity'] as const) if (s[field]?.length) out[field] = s[field];
-  out.index = data.hits.hits[0]._index;
-  return out;
-}
-
 /** Where a place sits among the others: coordinates, part of, contains, overlaps. */
 async function placeContext(id: string): Promise<Record<string, unknown> | null> {
   const graph = await placeGraph().catch(() => null);

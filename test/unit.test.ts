@@ -6,6 +6,8 @@ import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts
 import { anyToken, compile, linkedQuery, lookupKey, nothingResolved, type Resolved } from '../src/globalise/compile.ts';
 import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, type Node } from '../src/globalise/query.ts';
 import { withNames } from '../src/globalise/lookup.ts';
+import { definitionOf, recordPage } from '../src/globalise/referenceContext.ts';
+import { expandableWords, withVariants } from '../src/globalise/variants.ts';
 import { categoryToken, countParts, EVENT_TYPES, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
 import { encodeBody } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
@@ -73,7 +75,7 @@ describe('annotated text', () => {
 
   it('renders hits and tags compactly: the class, the event, the ids of what is linked', () => {
     expect(renderFragment(sample)).toBe(
-      'te «[Amsterdam]{loc_name place:GLOB2_937}» de [Coopman]{prf concept:45598da5-1a81-436e-939c-80f064ea0043} [Ioan Muis]{per_name} [getekend klavertje] [gearriveert]{Arriving} [ƒ]{Dimension}',
+      'te «[Amsterdam]{loc_name place:GLOB2_937}» de [Coopman]{prf thesaurus:45598da5-1a81-436e-939c-80f064ea0043} [Ioan Muis]{per_name} [getekend klavertje] [gearriveert]{Arriving} [ƒ]{Dimension}',
     );
   });
 
@@ -318,6 +320,18 @@ describe('query language', () => {
     expect(withNames(tree('@{place|place%3AGLOB_1|x}')!, person)).toEqual(tree('@{place|place%3AGLOB_1|x}'));
   });
 
+  it('gives the plain words their spelling variants, and nothing else', () => {
+    const query = tree('paard (zadel Peper)~5 "ezel" person:jan slav* 1680 batavia NOT IN place translation:(horse) NOT muil')!;
+    expect(expandableWords(query)).toEqual(['paard', 'zadel', 'peper', 'muil']);
+    const variants = new Map([['paard', ['paerd', 'peerd']], ['peper', ['peeper']]]);
+    expect(toQuery(withVariants(query, variants))).toBe(
+      'paard OR "paerd" OR "peerd" (zadel Peper OR "peeper")~5 "ezel" person:jan slav* 1680 batavia NOT IN place:* translation:(horse) NOT muil',
+    );
+    expect(JSON.stringify(compile(withVariants(tree('paard')!, variants)))).toBe(
+      '{"bool":{"should":[{"match_phrase":{"annotatedText":"paard"}},{"match_phrase":{"annotatedText":{"query":"paerd"}}},{"match_phrase":{"annotatedText":{"query":"peerd"}}}],"minimum_should_match":1}}',
+    );
+  });
+
   it('knows whether a search marks something in the transcription', () => {
     expect(marksText(tree('peper'))).toBe(true);
     expect(marksText(tree('event:Arriving'))).toBe(true);
@@ -560,5 +574,21 @@ describe('search on globalise.nl', () => {
   it('escapes markdown in labels', () => {
     expect(queryMarkdown([{ pill: { field: 'place', id: 'place:X', label: 'a [b]_c' } }])).toBe('📍 place: **a \\[b\\]\\_c**');
     expect(encodePill({ field: 'person', id: 'person:Person_1', label: 'Jan|Coen' })).toBe('@{person|person%3APerson_1|Jan%7CCoen}');
+  });
+});
+
+describe('reference data as context', () => {
+  it('reads the definition of a concept and its source from the descriptions of the index', () => {
+    const dutch = 'Persoon die het kopen en verkopen als beroep uitoefent.\n\nGeparafraseerd uit:\nBron: https://www.zotero.org/x\nReferentie: WNT.';
+    const english = 'Person who practices buying and selling as a profession, who trades.\n\nParaphrased from:\nSource: https://www.zotero.org/x\nReference: Vries, M. de. *WNT*.\n[Globalise translation]';
+    expect(definitionOf([dutch, english])).toEqual({ definition: 'Person who practices buying and selling as a profession, who trades.', source: 'Vries, M. de. *WNT*.' });
+    expect(definitionOf([dutch])).toEqual({ definition: 'Persoon die het kopen en verkopen als beroep uitoefent.', source: 'WNT.' });
+    expect(definitionOf([])).toBeNull();
+  });
+
+  it('gives the page of a record', () => {
+    expect(recordPage('thesaurus', 'thesaurus:45598da5-1a81-436e-939c-80f064ea0043')).toBe(
+      'https://globalise.nl/object-card/?uri=https%3A%2F%2Fid.globalise.nl%2Fhdl%3A20.500.14722%2Fthesaurus%3A45598da5-1a81-436e-939c-80f064ea0043',
+    );
   });
 });

@@ -120,9 +120,10 @@ function safeDecode(value: string): string {
 export const plainText = (segments: Segment[]): string => segments.map((s) => (typeof s === 'string' ? s : s.surface)).join('');
 
 /**
- * Tag rendering for an LLM: `[Specx]{per_name person:Person_26312}`, `[Coopman]{prf concept:<id>}`,
+ * Tag rendering for an LLM: `[Specx]{per_name person:Person_26312}`, `[Coopman]{prf thesaurus:<id>}`,
  * `[gearriveert]{Arriving}`: the class of a thing (its type when it has none), the class of an
- * event, and the ids of what the word is linked to, which get_record takes.
+ * event, and the keys of what the word is linked to: get_record takes them, and each is the end
+ * of the address of its page (referenceContext.ts).
  */
 function inlineTag(span: Span): string {
   const classes = tokensOf(span, 'nerClass');
@@ -130,7 +131,7 @@ function inlineTag(span: Span): string {
     ...(classes.length ? classes : tokensOf(span, 'ner')),
     ...tokensOf(span, 'events'),
     ...RECORD_LINKS.flatMap((link) => tokensOf(span, link).map((id) => `${link}:${id}`)),
-    ...tokensOf(span, 'thesaurus').map((id) => `concept:${id}`),
+    ...tokensOf(span, 'thesaurus').map((id) => `thesaurus:${id}`),
   ];
   return parts.length ? `[${span.surface}]{${parts.join(' ')}}` : span.surface;
 }

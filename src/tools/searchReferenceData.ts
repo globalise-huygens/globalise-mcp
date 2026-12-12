@@ -8,6 +8,7 @@ import { localId, objectCardUrl, uriFor, wayLeaves, wayLevels, type EntityKind }
 import { labelsFor } from '../globalise/lookup.ts';
 import { conceptLabels, resolveConceptInput } from '../globalise/concepts.ts';
 import { allNames, conceptClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
+import { definitionOf } from '../globalise/referenceContext.ts';
 import { placeDataExplanation } from './placeExplanation.ts';
 import { containedPlaces, normaliseName, placeGraph, placeName, placesMatching, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
 import { portalSearch, PORTAL_TABS } from '../globalise/portalSearch.ts';
@@ -99,7 +100,7 @@ export function registerSearchReferenceData(server: McpServer) {
     {
       title: 'Find persons, places, ships, organisations, polities, concepts, conversions',
       description:
-        'Searches the Globalise reference data by name (any recorded spelling) and/or filters: persons, places, ships, organisations (e.g. VOC), polities (e.g. Mataram), thesaurus concepts (professions, ranks, statuses, identities, document types, commodities) and currency/unit conversions. Filters: classification (a concept; records with it or a narrower one: e.g. a ship type, a place type, an occupation, or for concepts everything below a broader concept), place (records linked to a place or any place within it: persons by place of birth, death, residence or service; ships by places of building and voyages), period (year_from/year_to on the dates of the record). Returns ids to use in search_documents (entities, or after a field: place:<id>, person:<id>, ship:<id>, profession:<id>, concept:<id>) and get_record, with dates, places and classifications, and the number of documents whose text is linked to each (when count_mentions is on).',
+        'Searches the Globalise reference data by name (any recorded spelling) and/or filters: persons, places, ships, organisations (e.g. VOC), polities (e.g. Mataram), thesaurus concepts (professions, ranks, statuses, identities, document types, commodities; each with its definition) and currency/unit conversions. Filters: classification (a concept; records with it or a narrower one: e.g. a ship type, a place type, an occupation, or for concepts everything below a broader concept), place (records linked to a place or any place within it: persons by place of birth, death, residence or service; ships by places of building and voyages), period (year_from/year_to on the dates of the record). Returns ids to use in search_documents (entities, or after a field: place:<id>, person:<id>, ship:<id>, profession:<id>, concept:<id>) and get_record, with dates, places and classifications, and the number of documents whose text is linked to each (when count_mentions is on).',
       inputSchema: {
         query: z.string().max(200).optional().describe('Name or term, any spelling; wildcards allowed (e.g. "Coroman*", "koopman", "Pieter Both"). May be left out when filters are given.'),
         kinds: z.array(z.enum(Object.keys(KINDS) as [KindKey, ...KindKey[]])).optional().describe('Which kinds of record to search (default: all; with only filters, the kinds they apply to).'),
@@ -261,7 +262,7 @@ export function registerSearchReferenceData(server: McpServer) {
         ...(skipped.length ? { not_searched: skipped } : {}),
         ...(out.places?.length || place ? { place_data_explanation: placeDataExplanation(false) } : {}),
         how_to_use:
-          'Pass ids to search_documents via entities=[…] or after a field (person:<id>, place:<id>): each finds the mentions that the text links to that record, in any spelling (few organisations and polities are linked: search those by name too). Open a record with get_record. For a place with the places inside or around it, use region={"within": id} or {"near": id, "radius_km": …}; explore_places shows its relations. To count persons by occupation, place or decade, use analyze_persons.',
+          'Pass ids to search_documents via entities=[…] or after a field (person:<id>, place:<id>): each finds the mentions that the text links to that record, in any spelling (few organisations and polities are linked: search those by name too). Open a record with get_record. object_card_url is the page of a record on the portal (a concept: its definition and source; a person or ship: names, dates, sources): link the user to it when you name the record. For a place with the places inside or around it, use region={"within": id} or {"near": id, "radius_km": …}; explore_places shows its relations. To count persons by occupation, place or decade, use analyze_persons.',
         provenance: provenance(
           kinds.map((k) => `${config.searchBase}/${INDICES[KINDS[k].index]}/_search`),
           [CAVEATS.referenceData, CAVEATS.links, 'Mention counts are numbers of documents, not of mentions.', ...(hasPeriod ? ['Dates are those on the record (persons: birth, death, start and end of a status; ships: building, voyages, ownership): a record without dates is not found by a period.'] : [])],
@@ -324,6 +325,9 @@ async function addRecordDetails(key: KindKey, items: Array<Record<string, any>>,
       if (up.length) item.broader = up.map((b) => `${labels.get(b) ?? b} (${b})`);
       const sch = wayLeaves(s.conceptScheme);
       if (sch.length) item.vocabularies = sch.map((v) => labels.get(v) ?? v);
+      // What the concept means, as the thesaurus defines it, with where that is from.
+      const definition = definitionOf(s.description);
+      if (definition) Object.assign(item, { definition: definition.definition, ...(definition.source ? { definition_from: definition.source } : {}) });
     }
   });
 }

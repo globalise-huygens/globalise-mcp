@@ -72,6 +72,22 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     (r.record_matching?.used === 'links_and_names' && r.documents_matching === r.record_matching.documents_found.links_and_names
       ? documentsLink({ text: 'organisation:(@{organisation|group%3AORG_1|' })(r)
       : `the search is not the one with names: ${r.documents_matching} ${JSON.stringify(r.record_matching?.documents_found)}`)],
+  // Plain words as written, or with their spelling variants as the portal searches them.
+  ['search_documents', { query: '(paard zadel)~5', spelling_variants: true, page_size: 1, places_per_document: 0 }, (r) =>
+    (r.spelling_variants?.used === true && r.spelling_variants.variants?.paard?.includes('paerd') && r.spelling_variants.documents_found.with_variants > r.spelling_variants.documents_found.as_written
+      ? (r.search_on_globalise_nl?.query === '(paard zadel)~5' ? null : `the link is not the words as written: ${r.search_on_globalise_nl?.query}`)
+      : `no spelling variants: ${JSON.stringify(r.spelling_variants)?.slice(0, 300)}`)],
+  // The reference data as context: the definition of a concept and the page where a user reads it.
+  ['search_documents', { query: 'profession:koopman person:Person_26454', page_size: 1, places_per_document: 0 }, (r) => {
+    const records = r.reference_data?.records ?? [];
+    const concept = records.find((x: any) => x.kind === 'concept');
+    const person = records.find((x: any) => x.kind === 'person');
+    if (!concept?.definition || !/^https:\/\/globalise\.nl\/object-card\/\?uri=/.test(concept.object_card_url ?? '')) return `no definition or page of the concept: ${JSON.stringify(concept)?.slice(0, 300)}`;
+    if (!person?.years || !person.object_card_url) return `no context of the person: ${JSON.stringify(person)?.slice(0, 300)}`;
+    links.add(concept.object_card_url);
+    return r.spelling_variants === undefined ? null : 'spelling_variants for a query without plain words';
+  }],
+  ['search_reference_data', { query: 'koopman', kinds: ['concepts'], limit: 2, count_mentions: false }, (r) => (r.results?.concepts?.some((c: any) => c.definition && c.object_card_url) ? null : 'no definition of a concept')],
   ['get_record', { id: 'Person_26454' }, (r) => (r.corpus_usage?.documents_with_a_linked_mention > 0 ? null : `no linked mentions: ${JSON.stringify(r.corpus_usage)}`)],
   // The translation, languages, joined settlements, document types, narrower occupations.
   ['search_documents', { query: 'translation:((pepper cloves)~5) place:GLOB2_894', page_size: 3, snippets_per_document: 2 }, (r) =>

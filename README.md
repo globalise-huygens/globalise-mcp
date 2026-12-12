@@ -86,13 +86,33 @@ spellings, and an instruction to ask the user which they want. On 12 December 20
 and 9,206. The search link holds the query as it was searched, names included
 (`recordNames` and `withNames` in `src/globalise/lookup.ts`).
 
+**Plain words as written, or with their spelling variants: the user chooses too.** With
+`spelling_variants: true` every plain word of a query is also searched in its spelling variants,
+as the search page of the portal does: from kweepeer (`GLOBALISE_KWEEPEER_BASE`), which answers with
+a historical lexicon and with word embeddings of the corpus (`src/globalise/variants.ts`, after the
+portal's `queryExpansion/`). `(paard zadel)~5` finds 2 documents as written and 22 with variants.
+The answer has `spelling_variants`: the variants per word and the number of documents with and
+without them; without the option it says that the words were searched as written. The link to the
+portal has the words as written, since the portal adds the variants itself.
+
+**The reference data as context.** The search tools return `reference_data`: what Globalise records
+about the persons, places, ships, organisations, polities and concepts of a search. For a concept
+that is its definition with the source it cites, its other labels, its vocabulary and what it is
+below (all from `thesaurus-objects`, which has the definitions); for a person, ship, organisation or
+polity its names, years, types and places; for a place its names, types and what it is part of. Each
+has `object_card_url`, the page on the portal where a user reads the rest, and the assistant is
+told to use this for context and to link to it. `search_reference_data` gives the definition of
+each concept, `get_scan` names what an annotation is linked to, `search_documents` gives the page
+of each document type, and the tags of a text name what a word is linked to by its key
+(`thesaurus:<id>`, `person:<id>`), which is the end of the address of its page
+(`src/globalise/referenceContext.ts`).
+
 **Not in the portal: regions.** `search_documents`, `analyze_distribution`, `count_mentions` and
 `map_documents` take `region` = `{within: <place>}`, `{bbox: {south, west, north, east}}` or
 `{near: <place or "lat,lon">, radius_km}` (combined criteria are intersected), and the query language
 has `within:<place>`. A region is expanded, from the coordinates and the hierarchy paths in the
 object indices, to the place ids that occur in the text. The place graph is loaded once and cached
-for 6 hours (`src/globalise/places.ts`). The other difference with the portal: it adds spelling
-variants (kweepeer) to plain words, this server searches a word as written.
+for 6 hours (`src/globalise/places.ts`).
 
 The object indices (`person-objects`, `place-objects`, `ship-objects`, `organization-objects`,
 `polity-objects`, `thesaurus-objects`, `conversion-objects`) share one shape, described in
@@ -130,7 +150,8 @@ The link is the query tree of the search written out (`toParts` in `query.ts`), 
 as it was searched, with every id as a pill: `@{field|<kind>:<id>|label}`, each part
 percent-encoded, as the portal writes them. The assistant is told to put this link in its "Research
 strategy" section unchanged. A region is left out of the link and listed in `not_in_link`;
-`differences` says that the portal adds spelling variants to plain words. See
+`differences` says whether the plain words were searched as written (the portal adds their spelling
+variants) or with their variants. See
 `src/globalise/portalSearch.ts`.
 
 **Translations.** Document records on `id.globalise.nl` carry an English translation per page
@@ -221,7 +242,7 @@ Run it as its **own container** behind Traefik (see `Dockerfile`), not inside th
   heavy querying much easier, though.
 
 Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DOCUMENTS_INDEX`, `GLOBALISE_MAX_REQUEST_BYTES`, `GLOBALISE_DATA_BASE`,
-`GLOBALISE_PORTAL_BASE`, `GLOBALISE_REQUEST_TIMEOUT_MS`, `GLOBALISE_MAX_CONCURRENT_UPSTREAM`,
+`GLOBALISE_PORTAL_BASE`, `GLOBALISE_KWEEPEER_BASE`, `GLOBALISE_REQUEST_TIMEOUT_MS`, `GLOBALISE_MAX_CONCURRENT_UPSTREAM`,
 `GLOBALISE_CACHE_TTL_MS`, `GLOBALISE_RATE_LIMIT_PER_MINUTE`, `PORT`, `MCP_PATH`.
 
 ## Data issues found while building this
@@ -249,7 +270,6 @@ Configuration (environment variables): `GLOBALISE_SEARCH_BASE`, `GLOBALISE_DOCUM
 
 ## Roadmap
 
-- Spelling variants of plain words, as the portal has them (kweepeer), as an option.
 - Back to the alias `documents` once it points at an index with this structure.
 - Drop `src/data/settlementPlaces.ts` once the index fills `settlementId`.
 - Embed the Globalise viewer in the chat via [MCP Apps](https://modelcontextprotocol.io) (`ui://`

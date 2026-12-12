@@ -78,6 +78,8 @@ export function registerCountMentions(server: McpServer) {
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+        ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+        ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         provenance: provenance(
           [`${config.searchBase}/${config.documentsIndex}/_search`],

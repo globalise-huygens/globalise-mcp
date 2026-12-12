@@ -6,6 +6,7 @@ import { conceptLabels } from '../globalise/concepts.ts';
 import { DATE_BEGIN, DATE_END, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { localId, parseId, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
+import { recordPage } from '../globalise/referenceContext.ts';
 import { documentTranslations, locateTranslationSnippets } from '../globalise/translations.ts';
 import { mentionsForDocuments, topEntries, type MentionTally } from '../globalise/mentions.ts';
 import { placeGraph, placesInDocuments, type DocumentPlace, type PlaceGraph } from '../globalise/places.ts';
@@ -69,7 +70,7 @@ export function registerSearchDocuments(server: McpServer) {
         page: z.number().int().min(1).max(400).default(1),
         page_size: z.number().int().min(1).max(25).default(10),
         snippets_per_document: z.number().int().min(0).max(5).default(3),
-        snippet_format: z.enum(['plain', 'inline']).default('inline').describe('inline keeps the tags as [text]{class links}, e.g. [Specx]{per_name person:Person_26312}, [Coopman]{prf concept:<id>}, [gearriveert]{Arriving}; plain is just the text.'),
+        snippet_format: z.enum(['plain', 'inline']).default('inline').describe('inline keeps the tags as [text]{class links}, e.g. [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>}, [gearriveert]{Arriving}; plain is just the text.'),
         exact_total: z.boolean().default(false).describe('Count all hits exactly (slower for broad queries); otherwise totals above 10,000 are reported as "10000+".'),
         count_mentions: z.boolean().default(true).describe('Count the occurrences of the search terms in each returned document (and the spellings matched).'),
         show_es_query: z.boolean().default(false).describe('Include the Elasticsearch query for reproducibility.'),
@@ -180,6 +181,8 @@ export function registerSearchDocuments(server: McpServer) {
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
         ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+        ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+        ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         ...(countMentions ? { mentions_on_this_page: [...mentions.values()].reduce((s, t) => s + t.total, 0) } : {}),
         ...(built.searchesTranslation
@@ -189,6 +192,7 @@ export function registerSearchDocuments(server: McpServer) {
             }
           : {}),
         results,
+        ...(typeLabels.size ? { document_type_records: Object.fromEntries([...typeLabels].map(([id, label]) => [label, recordPage('thesaurus', id)])) } : {}),
         ...(args.geojson && graph ? { geojson: pageGeojson(results, graph) } : {}),
         ...(placesPer > 0
           ? {
@@ -197,7 +201,7 @@ export function registerSearchDocuments(server: McpServer) {
             }
           : {}),
         next_steps: results.length
-          ? 'Use get_document for full text and tags, get_scan (with quote=…) to verify a passage on the scan, analyze_distribution to see how documents spread over time and places, count_mentions for total occurrences.'
+          ? 'Give context from reference_data and link the records and concepts you name to their pages (object_card_url; document_type_records has the page of each document type, where its definition is). Use get_document for full text and tags, get_scan (with quote=…) to verify a passage on the scan, analyze_distribution to see how documents spread over time and places, count_mentions for total occurrences.'
           : 'No hits. Try spelling variants (OR), wildcards (*), fuzzy (~1), fewer filters, a name instead of an id (few organisations and polities are linked), or an id from search_reference_data.',
         provenance: provenance(
           [`${config.searchBase}/${config.documentsIndex}/_search`],

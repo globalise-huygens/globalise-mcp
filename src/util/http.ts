@@ -43,6 +43,8 @@ interface FetchJsonOptions {
   /** Skip the response cache (POST requests are cached by body unless this is set). */
   noCache?: boolean;
   maxBytes?: number;
+  /** Wait at most this long, where a search should not wait for a service (default: config.requestTimeoutMs). */
+  timeoutMs?: number;
 }
 
 /**
@@ -75,7 +77,7 @@ async function doFetch<T>(url: string, method: string, options: FetchJsonOptions
       headers,
       body: encoded?.body,
       redirect: 'follow',
-      signal: AbortSignal.timeout(config.requestTimeoutMs),
+      signal: AbortSignal.timeout(options.timeoutMs ?? config.requestTimeoutMs),
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

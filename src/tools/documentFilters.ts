@@ -9,12 +9,14 @@
 import { z } from 'zod';
 import { compile, localIdOf, type Query } from '../globalise/compile.ts';
 import { FIELD_OF_KIND, fieldOf, hasPart, hasWildcard } from '../globalise/documentFields.ts';
-import { parseId } from '../globalise/ids.ts';
+import { parseId, type EntityKind } from '../globalise/ids.ts';
 import { countBody, countOf, esMsearch } from '../globalise/es.ts';
 import { recordNames, regionIds, resolveQuery, withNames, type RecordMatching, type Resolution } from '../globalise/lookup.ts';
 import { anyPlaceClause, hasRegion, resolveRegion, settlementsIn, type RegionSpec } from '../globalise/places.ts';
 import { portalSearch, type PortalSearch } from '../globalise/portalSearch.ts';
 import { leaves, marksText, parse, searchesTranslation, type Node } from '../globalise/query.ts';
+import { describeRecords, RECORD_PAGES, type RecordContext } from '../globalise/referenceContext.ts';
+import { expandableWords, fetchVariants, VARIANTS_SOURCE, withVariants } from '../globalise/variants.ts';
 import { CAVEATS } from './common.ts';
 import { explainPlaces, type PlaceCriterion } from './placeExplanation.ts';
 
@@ -56,6 +58,12 @@ export const documentFilterShape = {
     .describe(
       'How a record that is given by id (a person, place, ship, organisation or polity, in entities or after its field) is found. links: only the mentions that the Globalise data links to that record, in any spelling; this relies on the automatic linking. links_and_names: also its names (those of its record, and the spellings that the text links to it elsewhere) as words inside a tagged name, linked or not; this finds mentions that were not linked, and other persons, places or ships with the same name. This is the user\'s choice: the answer gives the number of documents for both in record_matching; tell the user and ask which they want.',
     ),
+  spelling_variants: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Also search every plain word of the query in its spelling variants, as the search page of the portal does (kweepeer: a historical lexicon and word embeddings of the corpus): paard also finds paerd, peerd, paart. Not for a phrase in quotes, a word with a wildcard or ~, or the value of a field. Without it a word is searched as written. The answer lists the variants and the number of documents with and without them (spelling_variants); the variants are suggestions, and some are other words.',
+    ),
   region: regionShape.optional(),
   region_applies_to: z
     .enum(['mentions', 'place_of_writing', 'either'])
@@ -73,6 +81,7 @@ export type DocumentFilterArgs = {
   inventory?: string;
   document_type?: string;
   match_records?: RecordMatching;
+  spelling_variants?: boolean;
   region?: RegionSpec;
   region_applies_to?: 'mentions' | 'place_of_writing' | 'either';
 };
@@ -93,9 +102,16 @@ export interface BuiltDocumentQuery {
   searchedPlaces: Set<string>;
   /** How the records that the search gives by id were found, and what the other way finds; null without such records. */
   recordMatching: Record<string, unknown> | null;
+  /** The spelling variants that the plain words were searched with, or that they can be searched with; null without plain words. */
+  spellingVariants: Record<string, unknown> | null;
+  /** What the reference data says about the records and concepts of the search, with their pages; null without any. */
+  referenceData: Record<string, unknown> | null;
   /** The same search on globalise.nl/search, for the user to open and check. */
   portal: PortalSearch;
 }
+
+/** As many records and concepts of a search as are described for context. */
+const MAX_DESCRIBED = 8;
 
 const RECORD_MATCHING = {
   links:
@@ -135,7 +151,20 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   const names = await recordNames(linked);
   const matching: RecordMatching = args.match_records ?? 'links';
   const named = linked && names.size ? withNames(linked, names) : linked;
-  const tree = matching === 'links_and_names' ? named : linked;
+  const chosen = matching === 'links_and_names' ? named : linked;
+
+  // The plain words as written, or in their spelling variants as well (as the portal searches them).
+  const words = expandableWords(chosen);
+  let variants = new Map<string, string[]>();
+  let variantsFailed: string | null = null;
+  if (args.spelling_variants && words.length) {
+    variants = await fetchVariants(words).catch((error: unknown) => {
+      variantsFailed = error instanceof Error ? error.message : String(error);
+      return new Map<string, string[]>();
+    });
+  }
+  const spelled = (of: Node | null): Node | null => (of && variants.size ? withVariants(of, variants) : of);
+  const tree = spelled(chosen);
   if (matching === 'links_and_names') {
     for (const record of names.values()) {
       const resolution = resolutions.find((r) => r.field === record.field && r.input === localIdOf(record.id));
@@ -177,13 +206,22 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   };
   const query = toQuery(tree);
 
-  // What the other way would find, so that the user can choose.
+  // What the other ways would find, so that the user can choose: counted in one request.
+  const counted = new Map<string, Node | null>([
+    ...(names.size ? ([['links', spelled(linked)], ['links_and_names', spelled(named)]] as const) : []),
+    ...(variants.size ? ([['as_written', chosen], ['with_variants', tree]] as const) : []),
+  ]);
+  const counts = await esMsearch([...counted.values()].map((of) => ({ index: 'documents' as const, body: countBody(toQuery(of)) })));
+  const found = (name: string): number | null => {
+    const response = counts[[...counted.keys()].indexOf(name)];
+    return !response || 'error' in response ? null : countOf(response);
+  };
+
   let recordMatching: Record<string, unknown> | null = null;
   if (names.size) {
-    const [byLinks, byNames] = (await esMsearch([linked, named].map((of) => ({ index: 'documents' as const, body: countBody(toQuery(of)) })))).map((r) => ('error' in r ? null : countOf(r)));
     recordMatching = {
       used: matching,
-      documents_found: { links: byLinks, links_and_names: byNames },
+      documents_found: { links: found('links'), links_and_names: found('links_and_names') },
       records: [...names.values()].map((record) => ({
         record: `${record.label} (${localIdOf(record.id)})`,
         field: record.field,
@@ -195,6 +233,37 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
       ask_the_user: RECORD_MATCHING.ask,
     };
   }
+
+  let spellingVariants: Record<string, unknown> | null = null;
+  if (words.length) {
+    spellingVariants = !args.spelling_variants
+      ? { used: false, note: `The plain words (${words.join(', ')}) were searched as written. With spelling_variants=true each is also searched in its spelling variants, as the search page of the portal does. Tell the user which of the two this search is; it is their choice.` }
+      : {
+          used: variants.size > 0,
+          source: VARIANTS_SOURCE,
+          ...(variantsFailed ? { failed: `The variants could not be asked for (${variantsFailed}): the words were searched as written.` } : {}),
+          variants: Object.fromEntries(words.map((word) => [word, variants.get(word) ?? []])),
+          ...(variants.size ? { documents_found: { as_written: found('as_written'), with_variants: found('with_variants') } } : {}),
+          note: 'Each word was searched as written or as any of its variants. The variants are suggestions from a lexicon and from word embeddings, not checked for this query: some are inflections or other words (zadelmaker for zadel). Look at the spellings in the snippets (count_mentions lists them with their numbers); to search a selection, write the words yourself with OR and leave spelling_variants out. Tell the user that variants were searched, and how many documents they add.',
+        };
+  }
+
+  // What the reference data says about the records and concepts of the search: context, and where to read more.
+  const refs: Array<{ kind: EntityKind; id: string }> = [];
+  for (const { node } of leaves(linked)) {
+    const id = node.type === 'entity' ? parseId(node.id) : null;
+    if (id) refs.push({ kind: id.kind, id: id.id });
+  }
+  for (const { ids } of resolved.concepts.values()) for (const id of ids.slice(0, 3)) refs.push({ kind: 'thesaurus', id });
+  const distinct = [...new Map(refs.map((ref) => [`${ref.kind}:${ref.id}`, ref])).values()];
+  const described: RecordContext[] = distinct.length ? await describeRecords(distinct.slice(0, MAX_DESCRIBED)).catch(() => []) : [];
+  const referenceData = described.length
+    ? {
+        records: described,
+        ...(distinct.length > described.length ? { not_described: `${distinct.length - described.length} more records or concepts of this search; get_record describes any of them.` } : {}),
+        use: `What the Globalise reference data records about the persons, places, ships, organisations, polities and concepts of this search. Use it to give context (what a concept means, who or what a record is), and link the user to object_card_url: the page with the definition, names, dates and sources. get_record gives the whole record. ${RECORD_PAGES}`,
+      }
+    : null;
 
   // What the search is about: its values as they were given, without the names added for a record.
   const values = leaves(linked).filter((leaf) => leaf.field !== null && !leaf.inTranslation);
@@ -219,6 +288,7 @@ export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocu
   if (translation) caveats.push(CAVEATS.translationSearch);
 
   const placeExplanation = await explainPlaces({ criteria, region: args.region, scope: args.region_applies_to, regionSettlements, withNames: matching === 'links_and_names' });
-  const portal = portalSearch({ tree, notInLink });
-  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, portal };
+  // The portal adds the variants itself: the link holds the words as they were written.
+  const portal = portalSearch({ tree: chosen, notInLink, withVariants: variants.size > 0 });
+  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, spellingVariants, referenceData, portal };
 }

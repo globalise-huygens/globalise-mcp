@@ -4,6 +4,7 @@ import { config, INDICES } from '../config.ts';
 import { conceptLabels, conceptPaths, conceptRecord, conceptSchemes, resolveConceptInput, type ConceptRef } from '../globalise/concepts.ts';
 import { tokenTerm } from '../globalise/compile.ts';
 import { conceptToken } from '../globalise/documentFields.ts';
+import { RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { conceptClause } from '../globalise/records.ts';
 import { esMsearch } from '../globalise/es.ts';
 import { objectCardUrl, uriFor } from '../globalise/ids.ts';
@@ -81,6 +82,7 @@ export function registerBrowseConcepts(server: McpServer) {
         notes: [
           'Person counts and document_type include narrower concepts. linked_in_text counts the documents with a word linked to exactly this concept (search_documents with concept:<id> also finds the concepts below it). Omitted counts are zero.',
           'A concept can sit under several broader concepts (see paths_from_top_concept), so counts of siblings can overlap. A path can run through a top concept of another vocabulary.',
+          `object_card_url is the page of the concept, with its definition and its source: link the user to it. ${RECORD_PAGES}`,
         ],
         provenance: provenance(
           [record.uri, `${config.searchBase}/${INDICES.persons}/_search`, `${config.searchBase}/${INDICES.documents}/_search`],

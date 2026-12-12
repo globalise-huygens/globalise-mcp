@@ -58,9 +58,12 @@ export interface PortalSearchInput {
   /** Parts of the MCP search that the link cannot hold. */
   notInLink?: string[];
   differences?: string[];
+  /** The plain words were searched with their spelling variants, as the portal does by itself. */
+  withVariants?: boolean;
 }
 
-const SPELLING = 'The portal also searches a plain word in its spelling variants (kweepeer), so it can find more documents than the MCP, which searches the word as written. Put a word in quotes in the search bar for the same search.';
+const SPELLING = 'The portal also searches a plain word in its spelling variants (kweepeer), so it can find more documents than this search, which took the words as written (spelling_variants=true searches the variants too). Put a word in quotes in the search bar for the same search.';
+const SPELLING_USED = 'The plain words were searched with their spelling variants, as the portal does by itself: the link has the words as written. On the portal a user can switch variants off one by one, which changes the number.';
 
 /** The search on globalise.nl/search, with a link, the query as the bar holds it, and markdown. */
 export function portalSearch(input: PortalSearchInput): PortalSearch {
@@ -78,7 +81,7 @@ export function portalSearch(input: PortalSearchInput): PortalSearch {
       })
     : null;
   for (const region of regions) notInLink.push(`within:${region} (every place in it): the portal finds a place itself, not the places within it, so the link searches without the region`);
-  if (leaves(tree).some(({ field, node, inTranslation }) => field === null && node.type === 'term' && !inTranslation)) differences.push(SPELLING);
+  if (leaves(tree).some(({ field, node, inTranslation }) => field === null && node.type === 'term' && !inTranslation)) differences.push(input.withVariants ? SPELLING_USED : SPELLING);
 
   const pill = ({ field, id, label }: Pill): Node => ({ type: 'entity', field, id, label });
   const clauses: Node[] = [

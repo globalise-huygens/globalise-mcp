@@ -16,6 +16,8 @@ export const config = {
    * host (data.globalise.huygens.knaw.nl) still answers and is still accepted as input.
    */
   dataBase: env('GLOBALISE_DATA_BASE', 'https://id.globalise.nl/hdl:20.500.14722'),
+  /** Spelling variants of words, as the search page of the portal asks them (src/globalise/variants.ts). */
+  kweepeerBase: env('GLOBALISE_KWEEPEER_BASE', 'https://kweepeer.globalise.nl'),
   /** Research portal: scan viewer (/hdl:20.500.14722/inventory:<inv>/<page>) and object cards (/object-card/). */
   portalBase: env('GLOBALISE_PORTAL_BASE', 'https://globalise.nl'),
   /**

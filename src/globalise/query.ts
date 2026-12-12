@@ -537,7 +537,8 @@ function write(node: Node, level: number, out: Part[]): void {
       return void text(`)~${node.distance}`);
     case 'field': {
       text(`${node.field}:`);
-      const simple = TEXT_TYPES.has(node.clause.type);
+      // The translation is written with brackets, as the portal documents it: translation:(pepper).
+      const simple = TEXT_TYPES.has(node.clause.type) && fieldOf(node.field).search.by !== 'translation';
       if (!simple) text('(');
       write(node.clause, LEVEL.and, out);
       if (!simple) text(')');

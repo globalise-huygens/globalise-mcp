@@ -84,6 +84,13 @@ The search indices behind this server are work in progress; fields are being add
   original.
 - Every search tool also returns search_on_globalise_nl: the same search as a link to the search
   page of the portal, to give to the user.
+- Reference data as context: the search tools return reference_data, what Globalise records about
+  the persons, places, ships, organisations, polities and concepts of a search (the definition of
+  a concept with its source, names, dates, types), each with object_card_url: the page where the
+  user reads the rest. Use it to explain, and link to it.
+- Two choices are the user's: match_records (a record by the links of Globalise only, or by its
+  names as well) and spelling_variants (plain words as written, or with their spelling variants
+  as the portal searches them). The answers say what each finds.
 - globalise_about: this documentation (topics: overview, data_model, limitations, query_syntax, workflow).
 
 ## Documentation for the user
@@ -152,8 +159,9 @@ TEXT ANNOTATIONS (inside annotatedText): every tagged WORD says what it is, and 
  - Every word of a name carries the tokens itself: where a name starts and ends is not recorded.
    The tools join neighbouring words with the same tags into one mention, so two names of the same
    kind written right after each other become one. In text shown "inline" a mention is
-   [words]{class links}: [Specx]{per_name person:Person_26312}, [Coopman]{prf concept:<id>},
-   [gearriveert]{Arriving}; pass the ids to get_record.
+   [words]{class links}: [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>},
+   [gearriveert]{Arriving}; pass the ids to get_record. Each key (person:Person_26312,
+   thesaurus:<id>) is also the end of the address of the record's page: see PORTAL LINKS.
  - Classes describe the form of the words, not what they refer to: a place name is tagged as a
    place even when, in context, it stands for a ruler or a state.
  - Links are automatic: adjectives and misread words are linked too, the linked record is not
@@ -203,7 +211,7 @@ PLACES: HOW THEY RELATE (explore_places shows all of this for one place or regio
    matched as "the text mentions any of these place ids". Coordinates are points, so a box or
    radius includes a kingdom or island only if its single point falls inside.
 
-PORTAL LINKS (tools return them as viewer_url; do not build them yourself)
+PORTAL LINKS (tools return them; do not build viewer and search links yourself)
  - Scan:        ${config.portalBase}/hdl:20.500.14722/inventory:<inventory>/<page>
                 (e.g. scan NL-HaNA_1.04.02_1053_0002 → inventory:1053/0002).
                 With ?annotation=<annotation id> the viewer highlights that mention on the scan
@@ -218,7 +226,13 @@ PORTAL LINKS (tools return them as viewer_url; do not build them yourself)
                 person or concept is a pill, written @{field|<kind>:<id>|label} with each part
                 percent-encoded (e.g. @{profession|thesaurus%3Aa9c41960-…|ship%20carpenter}).
                 Every search tool returns its search as search_on_globalise_nl (url, query, markdown).
- - Object card: ${config.portalBase}/object-card/?uri=<record uri>
+ - Object card: ${config.portalBase}/object-card/?uri=<data>/<kind>:<id>
+                the page of a record or concept: the definition of a concept with its source,
+                the names, dates, types and sources of a person, place, ship, organisation or
+                polity. kind is place, person, ship, group (organisation), polity, thesaurus
+                (concept) or conversion. The tools give it as object_card_url for the records an
+                answer is about; for any other id you may build it from this pattern. Link the
+                user to it whenever you name a record or explain a concept.
  (<data> = ${config.dataBase})
 
 More:
@@ -351,9 +365,11 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
 - profession:, status:, identity:, attribute:, commodity:, shiptype:, document: and concept: find
   the words linked to a thesaurus concept or to any concept below it (query_interpretation says
   which concepts); a typed value also finds the word itself in a mention of that class.
-- A plain word is searched as it is written. The search page of the portal also searches its
-  spelling variants, so the same query can find more there (search_on_globalise_nl says so under
-  differences); add variants yourself with OR, wildcards or ~1.
+- A plain word is searched as it is written, unless spelling_variants=true: then also in its
+  spelling variants, as the search page of the portal does (kweepeer: a historical lexicon and
+  word embeddings of the corpus). The answer lists the variants and the documents found with and
+  without them. Variants are suggestions: they find more, and also inflections and other words.
+  You can also add variants yourself with OR, wildcards or ~1. Which to use is the user's choice.
 - For words near each other, ( … )~N, and for NOT IN, a document counts when the text has such a
   place; count_mentions then counts the words of those matches, not every occurrence of each term.
 - The indices are work in progress and are rebuilt periodically; cite the index version that the
@@ -373,11 +389,11 @@ export const QUERY_SYNTAX = `# Query syntax (search_documents "query")
 
 The query language is that of the search page of the portal (${config.portalBase}/search), so a query
 finds here what it finds there, and search_on_globalise_nl is the query as it was searched. Two
-differences: the portal also searches the spelling variants of a plain word, and it has no regions
-(within:, region).
+differences: the portal always searches the spelling variants of a plain word (here: the parameter
+spelling_variants=true), and it has no regions (within:, region).
 
 Words (searched in the transcription, without regard to capitals):
-  peper                     a word, as written
+  peper                     a word, as written; with spelling_variants=true also its variants
   "Coromandel kust"         an exact phrase;  "paard zadel"~5  the words loosely, up to 5 out of place
   timmer*  sl?ven  *paard*  wildcards: * any letters, ? one letter
   timmerman~1               words that differ one letter (~2 two, the most)
@@ -572,6 +588,12 @@ export const WORKFLOW = `# Research workflow
    count_mentions (occurrences); always look at corpus-normalised figures, not only raw counts.
 4. Read: get_document for the text around hits (use the inline format to see tags), and follow
    linked records with get_record.
+   Use the reference data for context: say what Globalise records about the persons, places,
+   ships, organisations and concepts that matter to the answer (reference_data in the search
+   answers; get_record, browse_concepts and search_reference_data for more), give the definition
+   of a concept the user may not know, with its source, and link each to its page
+   (object_card_url), so the user can read the definition, names, dates and sources there. Keep
+   it apart from what the documents say: the reference data is compiled by the project.
    When the user asks where something happened or wants a map or globe, use map_documents with
    the same filters (it opens an interactive map where the client supports it; otherwise draw one
    from the returned coordinates and say what the points mean).
@@ -625,7 +647,13 @@ they can be searched with translation:( … ), but a hit there is not a reading 
 uses the id of a person, place, ship, organisation or polity, it is the user's choice whether to rely on the
 links of Globalise only (match_records "links") or to include mentions by name and spelling as well
 ("links_and_names"): give them both document counts from record_matching, ask which they want unless they
-already chose, and say which one your findings rest on. Answer from
+already chose, and say which one your findings rest on. Whether plain words are searched as written or
+with their spelling variants (spelling_variants) is the user's choice too: say which was used. Use the
+reference data for context: say what it records about the persons, places, ships, organisations and
+concepts that matter to your answer (reference_data in search answers, get_record, browse_concepts), give
+the definition of a concept with its source, and link every record or concept you name to its page
+(object_card_url, or the pattern in globalise_about data_model), where the user finds the definition,
+names, dates and sources. Answer from
 what the tools return, not from your own knowledge: use that only to search well or give minimal context,
 and whenever you do, mark it explicitly as not coming from the archives (e.g. a separate "Not from the
 archives" section); if the archives do not answer the question, say so. Whenever a search involves places or regions, tell the user which places and mentions it took into account and which it did not, and the place-data limitations, from the tool's place_search_explanation. In every substantive answer, state the limitations that apply
