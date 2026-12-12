@@ -22,7 +22,7 @@ export interface Span {
 export type Segment = string | Span;
 
 /** The values of one kind of token on a span: its classes (nerClass), its event classes (events), … */
-export const tokensOf = (span: Span, key: string): string[] => span.tokens[key] ?? [];
+const tokensOf = (span: Span, key: string): string[] => span.tokens[key] ?? [];
 
 /** The record that a span is linked to, by the kind of the record. */
 export const linkOf = (span: Span, link: RecordLink): string | undefined => span.tokens[link]?.[0];
@@ -68,7 +68,7 @@ function parseSpan(surface: string, target: string): Span {
 }
 
 /** A hit term as the highlighter writes it: "place%3AGLOB2_937", "annotatedText%3Acaneel*", "goede+hoop". */
-export function decodeTerm(raw: string): string {
+function decodeTerm(raw: string): string {
   try {
     return decodeURIComponent(raw.replace(/\+/g, ' ')).replace(/^annotatedText:/, '');
   } catch {
@@ -94,7 +94,7 @@ const isLinked = (span: Span): boolean => RECORD_LINKS.some((link) => span.token
  * has no mark for where a name ends. Over a line break only words that are linked to the same
  * record or concept are joined: a list with a name per line stays a name per line.
  */
-export function mergeRuns(segments: Segment[]): Segment[] {
+function mergeRuns(segments: Segment[]): Segment[] {
   const out: Segment[] = [];
   for (let i = 0; i < segments.length; i += 1) {
     const segment = segments[i];
@@ -158,12 +158,12 @@ export function renderFragment(fragment: string, format: TextFormat = 'inline'):
   return collapseWhitespace(renderSegments(parseAnnotated(fragment), format, true));
 }
 
-export const collapseWhitespace = (text: string): string => text.replace(/\s+/g, ' ').trim();
+const collapseWhitespace = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
 // --- Highlighting in the Globalise viewer -------------------------------------------------------
-// Ported from globalise-search (unified/proposal2/scans.js: hitQuery, snippetText).
+// The viewer opens a document at a hit by a piece of its text (snippet) and a search to run on it (q).
 
-/** Drops annotation markup cut off at a fragment's edges ("…atavia](type%3APlace) van", "[Batavia](_hit_ter"). */
+/** Drops annotation markup cut off at a fragment's edges ("…atavia](ner%3APlace) van", "[Batavia](_hit_ter"). */
 function trimCutMarkup(fragment: string): string {
   return fragment
     .replace(/^([^[\]]*)\]\([^)]*\)/, '$1')
@@ -203,9 +203,9 @@ export function viewerSnippet(fragment: string): string | null {
 const MAX_HIT_TERMS = 20;
 
 /**
- * The viewer's `q`: the words that were highlighted in the fragments, each quoted and joined by
- * OR, so that the viewer highlights those words in the document whatever the search was (a
- * region, for one, is not in the portal's query language).
+ * A `q` for the viewer when the search itself can't be one (it has a region, which the portal
+ * does not search): the words that were highlighted in the fragments, each quoted and joined by OR.
+ * The viewer then marks those words wherever the document has them.
  */
 export function viewerHitQuery(fragments: string[]): string {
   const terms = new Map<string, string>();

@@ -39,7 +39,7 @@ function typeOf(node: Obj): string {
   return asArray(node.type).filter((t): t is string => typeof t === 'string').join('/');
 }
 
-export function timespanText(node: Json | undefined): string | null {
+function timespanText(node: Json | undefined): string | null {
   if (!isObj(node)) return null;
   const begin = (node.begin_of_the_begin ?? node.end_of_the_begin) as string | undefined;
   const end = (node.end_of_the_end ?? node.begin_of_the_end ?? node['crm:P82b_end_of_the_end']) as string | undefined;
@@ -58,7 +58,7 @@ const isEntityUri = (id: string): boolean =>
   !id.includes('/annotations:') && !id.includes('/type:') && !id.includes('#') && !id.endsWith('.annotations');
 
 /** One line describing a node: Type "label" <id> (dates) [classifications]. */
-export function oneLine(node: Json): string {
+function oneLine(node: Json): string {
   if (!isObj(node)) return String(node);
   const parts: string[] = [];
   const type = typeOf(node);
@@ -112,7 +112,7 @@ export function linkedEntities(record: Obj, limit = 80): { items: LinkedEntity[]
 }
 
 /** Bibliographic sources cited anywhere in the record (Linked Art "referred_to_by" / SKOS "source"). */
-export function citedSources(record: Obj, limit = 30): string[] {
+function citedSources(record: Obj, limit = 30): string[] {
   const out = new Set<string>();
   const visit = (node: Json, depth: number) => {
     if (depth > 12 || out.size >= limit * 3) return;

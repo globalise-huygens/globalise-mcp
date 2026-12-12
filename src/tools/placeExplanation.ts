@@ -7,7 +7,7 @@ import { placeGraph, regionOf, type PlaceGraph, type PlaceNode, type RegionSpec 
 
 const BIAS_PAGE = `${config.websiteBase}/research-responsibly/ethics/bias-and-limitations.md`;
 
-export const PLACE_LIMITATIONS = {
+const PLACE_LIMITATIONS = {
   linking:
     'Place mentions are linked to place records automatically. Mentions that were not linked (HTR misreadings, unknown spellings, places without a record) are missed; wrong links (a homonym, an adjective such as "Portugese", a misread word) are included.',
   meaning: 'A place tag says a place name is written there, not what it means in context: "Malabar" or "Ceylon" can stand for the Company government, the people or the ruler.',

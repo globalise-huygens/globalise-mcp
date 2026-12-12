@@ -223,7 +223,7 @@ async function conceptUses(ids: string[]): Promise<Map<string, number>> {
 }
 
 /** The concept fields of person-objects: occupations (the Occupations scheme), other statuses, identities. */
-export const PERSON_CONCEPT_FIELDS = ['personOccupation', 'personStatus', 'personIdentity'] as const;
+const PERSON_CONCEPT_FIELDS = ['personOccupation', 'personStatus', 'personIdentity'] as const;
 
 /** The concept schemes (vocabularies) of the thesaurus, with the number of concepts in each (a concept can be in several). */
 export async function conceptSchemes(): Promise<Array<ConceptRef & { identifier?: string; concepts: number; top_concepts: number }>> {

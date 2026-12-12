@@ -19,10 +19,10 @@ import { DATE_BEGIN } from './documentFields.ts';
 import { esSearch, type EsOptions, type EsQuery } from './es.ts';
 
 /** As many marked passages as are read of one document. */
-export const MAX_FRAGMENTS = 10_000;
+const MAX_FRAGMENTS = 10_000;
 
 /** Highlight settings that return the passages around the hits of a query, and nothing else. */
-export function mentionHighlight(query: EsQuery) {
+function mentionHighlight(query: EsQuery) {
   return { fields: { annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: MAX_FRAGMENTS, highlight_query: query } } };
 }
 
@@ -34,7 +34,7 @@ export interface MentionTally {
   bySurface: Map<string, number>;
 }
 
-export const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface: new Map() });
+const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface: new Map() });
 
 // A hit term that is a token of the index: a link to a record or concept, or a class of what is tagged.
 const LINK_TOKEN = /^(?:place|person|ship|group|polity|thesaurus):/;
@@ -98,7 +98,7 @@ export function tallyFragments(fragments: string[], into: MentionTally = emptyTa
   return into;
 }
 
-export function mergeTally(into: MentionTally, from: MentionTally): MentionTally {
+function mergeTally(into: MentionTally, from: MentionTally): MentionTally {
   into.total += from.total;
   for (const [k, v] of from.byTerm) into.byTerm.set(k, (into.byTerm.get(k) ?? 0) + v);
   for (const [k, v] of from.bySurface) into.bySurface.set(k, (into.bySurface.get(k) ?? 0) + v);

@@ -86,7 +86,7 @@ export async function conceptFamilies(ids: string[]): Promise<Map<string, string
 }
 
 /** The given concepts with every concept below them. */
-export async function conceptsWithBelow(ids: string[]): Promise<string[]> {
+async function conceptsWithBelow(ids: string[]): Promise<string[]> {
   return [...new Set([...(await conceptFamilies(ids)).values()].flat())];
 }
 

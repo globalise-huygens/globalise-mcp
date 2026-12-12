@@ -52,7 +52,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         ...documentFilterShape,
         dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(7).default(['decade', 'settlement']),
         top: z.number().int().min(3).max(50).default(15).describe('Buckets per dimension (time dimensions are always complete).'),
-        archive_depth: z.number().int().min(2).max(7).default(5).describe('Level in the archive hierarchy for archive_series (5 = series such as "Overgekomen brieven en papieren"; 7 ≈ inventory).'),
+        archive_depth: z.number().int().min(2).max(7).default(4).describe('Level in the archive hierarchy for archive_series: 3 = the series (Overgekomen brieven en papieren), 4 = the series per chamber (default), 5 = a range of inventory numbers, 6 = the inventory, 7 = a part of an inventory (few have parts).'),
       },
       annotations: { ...READ_ONLY, title: 'Analyse distribution' },
     },
@@ -60,7 +60,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
       const dimensions: Dimension[] = [...new Set<Dimension>(args.dimensions ?? ['decade', 'settlement'])];
       const top = args.top ?? 15;
       const built = await buildFromArgs(args);
-      const aggs = aggsFor(dimensions, top, args.archive_depth ?? 5);
+      const aggs = aggsFor(dimensions, top, args.archive_depth ?? 4);
 
       // The corpus baseline uses the same aggregations without the query (cached across calls).
       const [result, corpus] = await Promise.all([

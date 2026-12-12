@@ -99,13 +99,13 @@ function boundingBox(svg: string): [number, number, number, number] | null {
   return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
 }
 
-export const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
+const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
 
 /**
  * The best alignment of a quote's words with a run of words: greedy, allowing one skipped word on
  * either side per step, so it tolerates HTR noise. Null unless at least half of the quote matches.
  */
-export function alignWords(words: string[], quote: string): { start: number; end: number; score: number; quoteWords: number } | null {
+function alignWords(words: string[], quote: string): { start: number; end: number; score: number; quoteWords: number } | null {
   const target = quote.split(/\s+/).map(normaliseWord).filter(Boolean);
   if (!target.length || !words.length) return null;
   let best = { start: -1, end: -1, score: 0 };

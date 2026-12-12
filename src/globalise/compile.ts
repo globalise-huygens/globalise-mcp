@@ -64,7 +64,7 @@ const isOwnRecord = (id: string): boolean => !id.includes('://');
 
 const NO_MATCH: Query = { match_none: {} };
 
-export function oneOf(queries: Query[]): Query {
+function oneOf(queries: Query[]): Query {
   if (!queries.length) return NO_MATCH;
   return queries.length === 1 ? queries[0] : { bool: { should: queries, minimum_should_match: 1 } };
 }
@@ -92,7 +92,7 @@ export function anyToken(tokens: readonly string[]): Query {
 }
 
 /** What has dates that overlap the years. */
-export function overlapsYears(from?: number, to?: number): Query | null {
+function overlapsYears(from?: number, to?: number): Query | null {
   if (from === undefined && to === undefined) return null;
   const year = (value: number) => String(value).padStart(4, '0');
   return {

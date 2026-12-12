@@ -48,7 +48,7 @@ type Args = {
 
 const percent = (part: number, whole: number) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
 
-export const PERSONS_CAVEAT =
+const PERSONS_CAVEAT =
   'Person records are reference data, not a census: most (status "Contractant") are Company employees from muster-roll data, so counts show who the Company recorded and how it classified them. Dates are those on the record (birth, death, the start and end of a status such as a contract), not a lifespan; many records have only some of them. Places are places of birth, death, residence (often place of origin in Europe, linked to GeoNames) or service.';
 
 export function registerAnalyzePersons(server: McpServer) {

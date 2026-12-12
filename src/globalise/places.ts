@@ -76,7 +76,7 @@ export interface PlaceSource {
 }
 
 /** The bare place id of a URI (id.globalise.nl or data.globalise…), an index key (place:GLOB_1) or a bare id. */
-export const placeIdOf = (value: string): string => localId(/place:([^/#?|]+)$/.exec(value)?.[0] ?? value);
+const placeIdOf = (value: string): string => localId(/place:([^/#?|]+)$/.exec(value)?.[0] ?? value);
 
 /**
  * Builds the graph from index records (ids bare or as index keys). Pure: the ways of the other
@@ -225,7 +225,7 @@ async function countPerPlace(query: Record<string, unknown>, ids: string[]): Pro
 const documentCounts = (ids: string[]) => countPerPlace({ match_all: {} }, ids);
 
 /** Documents whose text links a mention to this place. */
-export const placeTerm = (id: string) => tokenTerm(linkToken('place', id));
+const placeTerm = (id: string) => tokenTerm(linkToken('place', id));
 
 /** Documents mentioning any of these places. */
 export const anyPlaceClause = (ids: string[]) => anyToken(ids.map((id) => linkToken('place', id)));
@@ -262,7 +262,7 @@ export const normaliseName = (s: string): string =>
   s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 /** Places with a spelling equal to the name (accents and punctuation ignored), best first. */
-export function placesNamed(graph: PlaceGraph, name: string): PlaceNode[] {
+function placesNamed(graph: PlaceGraph, name: string): PlaceNode[] {
   const key = normaliseName(name);
   if (!key) return [];
   const exact = [...graph.nodes.values()].filter((n) => n.names.some((s) => normaliseName(s) === key));
@@ -495,7 +495,7 @@ const settlementCache = new LruCache<string[]>(1, 6 * 60 * 60_000);
  * Every distinct place of writing (documents.settlement), cached. A document sent from more than
  * one settlement has them joined ("Batavia,Surat"): these are the settlements themselves.
  */
-export function settlementValues(): Promise<string[]> {
+function settlementValues(): Promise<string[]> {
   return settlementCache.getOrCompute('settlements', async () => {
     const data = await esSearch('documents', { size: 0, aggs: { s: { terms: { field: 'settlement', size: 5000 } } } });
     const counted = (data.aggregations?.s?.buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) }));

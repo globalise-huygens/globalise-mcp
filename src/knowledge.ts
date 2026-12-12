@@ -31,7 +31,7 @@ const PAGES = {
 const page = (key: keyof typeof PAGES, anchor?: string): string =>
   `${config.websiteBase}/${PAGES[key]}${anchor ? `#${anchor}` : ''}`;
 
-export const OVERVIEW = `# Globalise: what this server gives access to
+const OVERVIEW = `# Globalise: what this server gives access to
 
 Globalise (https://globalise.nl, Huygens Institute) makes part of the archives of the Dutch East
 India Company (VOC) searchable: the "Overgekomen Brieven en Papieren" (OBP; in English the Copied
@@ -42,7 +42,7 @@ by language models, grouped into documents, and linked to curated reference data
 ships, organisations, polities, a thesaurus). It is not the whole VOC archive: see "limitations".
 
 The research portal (scan and transcription viewer, object cards) is at ${config.portalBase}.
-The search indices behind this server are work in progress; fields are being added.
+The tools say which index they searched (${config.documentsIndex} for the documents); cite it.
 
 ## Tools
 - search_documents: full-text + structured search in the annotated transcriptions, with the query
@@ -74,7 +74,11 @@ The search indices behind this server are work in progress; fields are being add
 - analyze_persons: count person records by occupation, status, identity, relation, place or decade,
   with filters (concepts, places, period, name), drill-down and cross-tabulation (e.g. occupations
   of persons linked to a region, or a military occupation by decade).
-- get_record: the full reference record (or document metadata) for any Globalise id/URI.
+- get_record: the full reference record (or document metadata) for any Globalise id/URI, with
+  its page on the portal (object_card_url) and how many documents are linked to it.
+- One record, one number: documents_with_a_linked_mention is the number of documents that
+  search_documents finds for the id of a record or concept (a concept with the concepts below
+  it); get_record, search_reference_data and browse_concepts give that same number.
 - get_document: a document's metadata, text (paged), tagged entities and scan list; locate_quote
   finds a passage and gives a viewer link that opens the document at it; translation="pages" adds
   the English machine translation of its pages.
@@ -91,6 +95,8 @@ The search indices behind this server are work in progress; fields are being add
 - Two choices are the user's: match_records (a record by the links of Globalise only, or by its
   names as well) and spelling_variants (plain words as written, or with their spelling variants
   as the portal searches them). The answers say what each finds.
+- An answer says what it could not add: left_out, not_added, not_counted (a side request that
+  failed or took too long, a document too large to count in). Pass that on; the rest stands.
 - globalise_about: this documentation (topics: overview, data_model, limitations, query_syntax, workflow).
 
 ## Documentation for the user
@@ -107,7 +113,7 @@ matters for their question, and whenever they want to know more:
 - Citation guide: ${page('citation')}
 `;
 
-export const DATA_MODEL = `# Data model: how Globalise objects relate
+const DATA_MODEL = `# Data model: how Globalise objects relate
 
 ARCHIVE (NL-HaNA 1.04.02, VOC)
  └─ INVENTORY (e.g. 1968) = usually one bound volume = one IIIF Manifest
@@ -157,8 +163,10 @@ TEXT ANNOTATIONS (inside annotatedText): every tagged WORD says what it is, and 
    punishment; Conflict & violence; Improvement & deterioration). The participants of an event are
    not in the index. globalise_about topic query_syntax lists the classes.
  - Every word of a name carries the tokens itself: where a name starts and ends is not recorded.
-   The tools join neighbouring words with the same tags into one mention, so two names of the same
-   kind written right after each other become one. In text shown "inline" a mention is
+   The tools join neighbouring words into one mention when they are one thing: words linked to
+   the same record or concept (also over a line break), and words with the same tags on one line.
+   So two names of the same kind right after each other on a line become one mention, and a list
+   with a name per line is a mention per line. In text shown "inline" a mention is
    [words]{class links}: [Specx]{per_name person:Person_26312}, [Coopman]{prf thesaurus:<id>},
    [gearriveert]{Arriving}; pass the ids to get_record. Each key (person:Person_26312,
    thesaurus:<id>) is also the end of the address of the record's page: see PORTAL LINKS.
@@ -240,7 +248,7 @@ More:
 - Data model & ontologies: ${page('dataModel')}
 `;
 
-export const LIMITATIONS = `# Source criticism, bias and limitations
+const LIMITATIONS = `# Source criticism, bias and limitations
 
 This summarises the Globalise website page "Bias & limitations" (${page('biasAndLimitations')}),
 which is the authoritative version. Tell the user about the limitations that affect their question,
@@ -319,8 +327,11 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   meant: homonyms produce false hits, other spellings are missed.
   Which of the two to rely on is the user's choice. Every search with a record id reports both in
   record_matching: the documents found by the links alone (match_records="links", the default)
-  and with the names and linked spellings of the record as well ("links_and_names"). Tell the
-  user both numbers and ask which they want; say which one each finding rests on.
+  and with the names of the record as well ("links_and_names"): the names of the reference data,
+  and the spellings that the text links to it in a sample of 100 of its documents where they look
+  like one of those names (Zwaerdecroon, Oost Jndische Comp:). A linked spelling that looks like
+  no name of the record (Jappan linked to Java) is listed as not searched: it is as likely a wrong
+  link. Tell the user both numbers and ask which they want; say which one each finding rests on.
   The "corpus mentions" annotation collections attached to reference records are incomplete;
   prefer search_documents with the id for coverage.
 
@@ -355,6 +366,15 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   muster roll can mention "soldaat" hundreds of times), so give per-document figures and the top
   documents alongside totals. Above a threshold (default 500 documents) mention totals are
   estimates from a random sample, reported with a 95% interval.
+- What one mention is: the index marks words one by one. Words linked to the same record are one
+  mention; tagged words of the same class on one line are one mention (two names next to each
+  other count as one; a name per line counts per line); the words of a phrase are one; the same
+  plain word twice is two. A document is read to its first 10,000 marked passages: a total with
+  capped_documents is a lower bound.
+- A document of 300 scans or more is listed by search_documents without its mentions and places
+  (not_counted): marking them takes the search server too long. Its text is searched as any other.
+- The search server stops a search after ${Math.round(config.searchTimeoutMs / 1000)} seconds, and a tool call after ${Math.round(config.toolTimeoutMs / 1000)}: the
+  answer is then an error that says so, never a part of the results.
 - Document totals above 10,000 are exact only when requested; paging stops at 10,000 hits.
 - Relevance ranking is lexical (BM25), not semantic. The English translations are machine
   translations by a language model from the machine transcription, unchecked. They can be searched
@@ -372,8 +392,9 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   You can also add variants yourself with OR, wildcards or ~1. Which to use is the user's choice.
 - For words near each other, ( … )~N, and for NOT IN, a document counts when the text has such a
   place; count_mentions then counts the words of those matches, not every occurrence of each term.
-- The indices are work in progress and are rebuilt periodically; cite the index version that the
-  tools report (e.g. annotated-documents.2026.12.10) together with document/scan ids.
+- Cite the index version that the tools report (e.g. ${config.documentsIndex}) together with
+  document/scan ids: a next index can count differently. The reference data (persons, places,
+  concepts) is rebuilt from time to time; its figures are read live.
 
 ## Interpretation, and your own role
 - A search result is a fragment of a larger document, shaped by its type, author and purpose. Read
@@ -385,12 +406,14 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   never present a quotation you have not verified on the scan.
 `;
 
-export const QUERY_SYNTAX = `# Query syntax (search_documents "query")
+const QUERY_SYNTAX = `# Query syntax (search_documents "query")
 
 The query language is that of the search page of the portal (${config.portalBase}/search), so a query
-finds here what it finds there, and search_on_globalise_nl is the query as it was searched. Two
+finds here what it finds there, and search_on_globalise_nl is the query as it was searched. The
 differences: the portal always searches the spelling variants of a plain word (here: the parameter
-spelling_variants=true), and it has no regions (within:, region).
+spelling_variants=true), and it has no regions (within:, region). A boost (peper^2) is left out
+here, with a note: it only changes the order by relevance. The portal's earlier way of writing
+(near( … ), containing( … ), type:, placeId:, personId:) is refused here with what to write now.
 
 Words (searched in the transcription, without regard to capitals):
   peper                     a word, as written; with spelling_variants=true also its variants
@@ -402,8 +425,13 @@ Words (searched in the transcription, without regard to capitals):
   (paard zadel)~5           both within 5 words of each other, in any order
   The operators are written in capitals and bind, from tight to loose: NOT, NOT IN, AND, OR, and
   then the space between terms. So  paard OR ezel zadel  is  (paard OR ezel) AND zadel.
+  In small letters (or, and, not) they are words that are searched; a - or + before a word is
+  ignored (write NOT). query_interpretation has a note for each of these.
   A word with a hyphen or another sign (gouverneur-generaal) is its parts next to each other.
   A word before a colon that is no field (Comp:s) is searched as text.
+  To search for a sign of the language itself, put a \\ before it: \\( \\* \\: \\/.
+  Limits: ( … )~N and "…"~N up to 1000 words; 30 words with a wildcard, ~ or regular expression;
+  brackets 20 deep. A wildcard or regular expression of signs alone (*, /.*/) is refused.
 
 What the text tags: field:value, field:"more words", field:(a OR b), field:* (any)
   A NAME finds its words inside a tagged name, linked or not, in that spelling only. An ID finds
@@ -482,15 +510,19 @@ Examples:
   (person:Person_26454 event:Arriving)~10  an arrival near a mention of this person
   (within:"Kerala" commodity:peper)~10     pepper near any place in Kerala
 
-A query that can't be searched (a bracket that is not closed, an unknown event class, a field
-that is not marked in the text inside ( … )~N) is refused with what to write instead.
+A query that can't be searched (a bracket that is not closed, an operator without a term, an
+unknown event class, a field that is not marked in the text inside ( … )~N, NOT inside
+person:( … ), an id that the reference data does not have) is refused with what to write instead.
+search_on_globalise_nl writes the query as the portal does, with brackets around an OR between
+other terms: (paard OR ezel) zadel. A picked record is @{field|kind:id|label} there; such a pill
+can be written in a query too.
 
 Region parameter (search_documents, analyze_distribution, count_mentions, map_documents):
   region={"within": "GLOB_405"}                          inside a place (as within:)
   region={"near": "GLOB2_894", "radius_km": 50}          around a place (or "near": "-6.13,106.82")
   region={"bbox": {"south": -9, "west": 105, "north": -5, "east": 115}}   a box (Java)
   region_applies_to: "mentions" (default) | "place_of_writing" (the settlements whose place is in
-                     the region) | "either"
+                     the region; the search link then has those settlements) | "either"
   Check what a region contains with explore_places first; query_interpretation lists the places
   used and the overlaps followed.
 `;
@@ -568,7 +600,7 @@ sources, and never cite a document for it. If the archives do not answer the que
 rather than answering from memory.
 `;
 
-export const WORKFLOW = `# Research workflow
+const WORKFLOW = `# Research workflow
 
 1. Clarify the question; translate key terms into period Dutch, with spelling variants
    (e.g. peper/peeper, slaaf/slaven/slaeven, Coromandel/Choromandel/Cormandel).
@@ -653,7 +685,8 @@ reference data for context: say what it records about the persons, places, ships
 concepts that matter to your answer (reference_data in search answers, get_record, browse_concepts), give
 the definition of a concept with its source, and link every record or concept you name to its page
 (object_card_url, or the pattern in globalise_about data_model), where the user finds the definition,
-names, dates and sources. Answer from
+names, dates and sources. When an answer lists left_out, not_added, not_counted or capped_documents,
+tell the user what is missing from it. Answer from
 what the tools return, not from your own knowledge: use that only to search well or give minimal context,
 and whenever you do, mark it explicitly as not coming from the archives (e.g. a separate "Not from the
 archives" section); if the archives do not answer the question, say so. Whenever a search involves places or regions, tell the user which places and mentions it took into account and which it did not, and the place-data limitations, from the tool's place_search_explanation. In every substantive answer, state the limitations that apply

@@ -24,7 +24,7 @@ export type EsQuery = Record<string, unknown>;
  * all, when another part failed (for instance on a translation longer than the highlighter reads).
  * Such an answer is not used as the results.
  */
-export function failIfNotWhole<R extends { _shards?: EsResponse['_shards']; timed_out?: boolean }>(response: R, url = ''): R {
+function failIfNotWhole<R extends { _shards?: EsResponse['_shards']; timed_out?: boolean }>(response: R, url = ''): R {
   if (response?.timed_out) throw new UpstreamError(TOO_LONG, 504, url);
   const shards = response?._shards;
   if (shards && shards.failed > 0) {

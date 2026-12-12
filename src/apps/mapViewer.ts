@@ -13,8 +13,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { VERSION } from '../config.ts';
 
-export const MAP_VIEWER_URI = 'ui://globalise/map-viewer.html';
+const MAP_VIEWER_URI = 'ui://globalise/map-viewer.html';
 const MCP_APP_MIME = 'text/html;profile=mcp-app';
 const PROTOCOL_VERSION = '2026-01-26';
 
@@ -61,7 +62,7 @@ export function registerMapViewer(server: McpServer) {
   );
 }
 
-export function mapHtml(libs: { d3Array: string; d3Geo: string; topojson: string; land: string }): string {
+function mapHtml(libs: { d3Array: string; d3Geo: string; topojson: string; land: string }): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -533,7 +534,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
   resize(); draw();
   status('Connecting to the chat app…');
   request('ui/initialize', {
-    appInfo: { name: 'globalise-map-viewer', version: '0.2.0' },
+    appInfo: { name: 'globalise-map-viewer', version: ${JSON.stringify(VERSION)} },
     appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
     protocolVersion: PROTOCOL_VERSION,
   }).then((result) => {

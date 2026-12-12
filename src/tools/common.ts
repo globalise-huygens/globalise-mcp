@@ -39,7 +39,7 @@ export const CAVEATS = {
 
 const versionCache = new LruCache<string>(20, 60 * 60_000);
 
-/** The concrete index name behind an alias (e.g. annotated-documents.2026.11.05), for citation. */
+/** The concrete index name behind an alias (annotated-documents.2026.12.10 behind an alias of the documents), for citation. */
 export async function indexVersion(index: IndexKey): Promise<string> {
   return versionCache.getOrCompute(index, async () => {
     const data = await esSearch(index, { size: 1, _source: false, query: { match_all: {} } });
@@ -51,7 +51,7 @@ export function json(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 1) }] };
 }
 
-export function errorResult(error: unknown): CallToolResult {
+function errorResult(error: unknown): CallToolResult {
   const message = error instanceof UpstreamError
     ? `Globalise service error: ${error.message}${error.status === 429 || error.status >= 500 ? ' (the service may be busy; try again shortly or narrow the request)' : error.status === 0 ? ' (the request did not get an answer in time or the service is down; try again, or narrow the request if it was a broad search)' : ''}`
     : error instanceof Error

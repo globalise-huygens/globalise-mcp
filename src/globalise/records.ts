@@ -23,7 +23,7 @@ import { countOf, esMsearch, splitTitles } from './es.ts';
 import { esId, localId, type EntityKind } from './ids.ts';
 
 /** The kind of record in each object index, which is the prefix of its keys. */
-export const KIND_OF_INDEX: Partial<Record<IndexKey, EntityKind>> = {
+const KIND_OF_INDEX: Partial<Record<IndexKey, EntityKind>> = {
   persons: 'person',
   places: 'place',
   ships: 'ship',
@@ -109,7 +109,7 @@ export function yearSpan(source: { dateBegin?: unknown; dateEnd?: unknown }): { 
 }
 
 /** Indices with a `place` field of ways, and what their places are. */
-export const PLACE_FIELD_INDICES: Array<{ index: IndexKey; name: string; places: string }> = [
+const PLACE_FIELD_INDICES: Array<{ index: IndexKey; name: string; places: string }> = [
   { index: 'persons', name: 'persons', places: 'places of birth, death, residence or service' },
   { index: 'ships', name: 'ships', places: 'places of building, voyages (departure, arrival), ownership, loss' },
   { index: 'organisations', name: 'organisations', places: 'seat or area' },

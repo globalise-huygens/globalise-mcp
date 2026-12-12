@@ -195,7 +195,7 @@ export interface FieldDefinition {
 }
 
 /** What the index writes between the settlements of a document that was sent from more than one. */
-export const SETTLEMENT_SEPARATOR = ',';
+const SETTLEMENT_SEPARATOR = ',';
 
 // The concepts at the top of what a field with concepts is about (the portal's conceptRoots).
 const ROOTS = {

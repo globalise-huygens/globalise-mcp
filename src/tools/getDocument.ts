@@ -49,7 +49,7 @@ export function registerGetDocument(server: McpServer) {
       const parsed = parseId(args.document_id);
       if (!parsed || parsed.kind !== 'document') throw new Error(`Not a document id: ${args.document_id} (expected e.g. NL-HaNA_1.04.02_1968_0347-0350)`);
 
-      // The key of a document in the index is its bare name (identifier is stored, not indexed).
+      // The key of a document in the index is its bare name.
       const data = await esSearch<Record<string, any>>('documents', { size: 1, _source: { excludes: ['translation'] }, query: { ids: { values: [parsed.id] } } });
       const hit = data.hits.hits[0];
       if (!hit) throw new Error(`Document ${parsed.id} is not in the documents index (it may have been re-segmented; try search_documents with inventory:${parsed.id.split('_')[2]}).`);
@@ -215,7 +215,7 @@ async function locate(documentId: string, scanIds: string[], quote: string, text
  * least 40 characters: the viewer finds a snippet with indexOf, so a short or repeated one would
  * open another place.
  */
-export function uniqueSnippet(text: string, start: number, end: number, maxLength = 300): string {
+function uniqueSnippet(text: string, start: number, end: number, maxLength = 300): string {
   let from = start;
   let to = end;
   const unique = () => text.indexOf(text.slice(from, to)) === text.lastIndexOf(text.slice(from, to));
