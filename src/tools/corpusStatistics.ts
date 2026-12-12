@@ -11,28 +11,36 @@ import { z } from 'zod';
 import { config, INDICES, type IndexKey } from '../config.ts';
 import { conceptSchemes } from '../globalise/concepts.ts';
 import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
-import { parseWords } from '../globalise/annotatedText.ts';
-import { ANNOTATION_TYPES, annotationToken, countParts, DATE_BEGIN, DATE_END, languageName, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
+import { ANY_EVENT_TOKENS, categoryToken, classToken, countParts, DATE_BEGIN, DATE_END, ENTITY_CLASSES, EVENT_CATEGORIES, EVENT_TYPES, eventToken, languageName, TRANSLATION_FIELD, type EntityClass, type EventCategory } from '../globalise/documentFields.ts';
 import { countEstimate } from '../globalise/mentions.ts';
 import { placeGraph } from '../globalise/places.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 const TEXT = 'annotatedText';
 
+/** Documents with a word that carries a token of this kind (the key of the token, as documentFields.ts lists them). */
+const linkedTo = (key: string): EsQuery => ({ prefix: { [TEXT]: `${key}:` } });
+const tagged = (entityClass: EntityClass): EsQuery => ({ term: { [TEXT]: classToken(entityClass) } });
+
 /** Documents index: number of documents with … */
 const DOCUMENT_COUNTS: Record<string, EsQuery> = {
   // Documents without a place of writing have settlement "" rather than no value.
   with_place_of_writing: { bool: { filter: { exists: { field: 'settlement' } }, must_not: { term: { settlement: '' } } } },
   with_document_type: { exists: { field: 'documentTypeIdPaths' } },
-  with_profession: { exists: { field: 'professionIdPaths' } },
   // Any word: some documents have an empty translation, which counts as a value.
   with_translation: { wildcard: { [TRANSLATION_FIELD]: { value: '*' } } },
   with_language: { exists: { field: 'language' } },
-  with_place_tag: { term: { [TEXT]: annotationToken('Place') } },
-  with_linked_place: { prefix: { [TEXT]: 'placeId:' } },
-  with_person_tag: { term: { [TEXT]: annotationToken('Person') } },
-  with_role_concept: { prefix: { [TEXT]: 'personId:' } },
-  with_event_tag: { prefix: { [TEXT]: 'event:' } },
+  with_place_name: tagged('loc_name'),
+  with_linked_place: linkedTo('place'),
+  with_person_name: tagged('per_name'),
+  with_linked_person: linkedTo('person'),
+  with_ship_name: tagged('ship'),
+  with_linked_ship: linkedTo('ship'),
+  with_organisation: tagged('org'),
+  with_linked_organisation: linkedTo('group'),
+  with_linked_polity: linkedTo('polity'),
+  with_linked_concept: linkedTo('thesaurus'),
+  with_event: { terms: { [TEXT]: ANY_EVENT_TOKENS } },
 };
 
 /** Reference indices counted as "records". */
@@ -60,24 +68,27 @@ const PERSON_COUNTS: Record<string, EsQuery> = {
 
 /** Mention-level figures (runs of tagged words), estimated from a random sample of documents. */
 const MENTION_ESTIMATES: Record<string, { query: EsQuery; description: string }> = {
-  place_tags: { query: { term: { [TEXT]: annotationToken('Place') } }, description: 'mentions tagged as Place' },
-  linked_place_tags: { query: { prefix: { [TEXT]: 'placeId:' } }, description: 'Place mentions linked to a place record' },
-  person_tags: { query: { term: { [TEXT]: annotationToken('Person') } }, description: 'mentions tagged as Person' },
-  role_concept_tags: { query: { prefix: { [TEXT]: 'personId:' } }, description: 'Person mentions with a role/profession concept' },
-  event_tags: { query: { prefix: { [TEXT]: 'event:' } }, description: 'mentions tagged as an event' },
+  place_names: { query: tagged('loc_name'), description: 'mentions tagged as the name of a place' },
+  linked_places: { query: linkedTo('place'), description: 'mentions linked to a place record (names and words derived from them)' },
+  person_names: { query: tagged('per_name'), description: 'mentions tagged as the name of a person' },
+  linked_persons: { query: linkedTo('person'), description: 'mentions linked to a person record' },
+  linked_ships: { query: linkedTo('ship'), description: 'mentions linked to a ship record' },
+  occupations: { query: tagged('prf'), description: 'mentions tagged as an occupation, rank or title' },
+  linked_concepts: { query: linkedTo('thesaurus'), description: 'mentions linked to a thesaurus concept' },
+  events: { query: { prefix: { [TEXT]: 'events:' } }, description: 'mentions tagged as an event' },
 };
 
 /** What the indices cannot answer yet, and why. Keep this in step with the indices. */
 const NOT_AVAILABLE = [
-  'Most-used roles across the corpus: tags are stored inside the text field, which cannot be aggregated. Count one concept at a time with count_mentions or search_reference_data. (Places can be ranked, because their ids are known in advance: see place_records.most_mentioned and analyze_distribution dimension "place".)',
+  'Most-mentioned persons, ships or concepts across the corpus: the links are stored inside the text field, which cannot be aggregated. Count one at a time with count_mentions, get_record (corpus_usage) or search_reference_data. (Places can be ranked, because their ids are few enough to ask one by one: see place_records.most_mentioned and analyze_distribution dimension "place".)',
+  'Mentions that are linked to no record: a name is tagged wherever it is recognised, but linked only where the data knows who or what is meant. Organisations and polities are hardly linked at all; search those by name.',
   'Places mentioned in the text that have no record in the place index: their mentions cannot be ranked or put on a map.',
-  'Linked mentions of persons, ships, organisations and polities: these are not linked by id in the text yet (only matched by spelling). annotation_tokens lists the tokens the text has now: a later index is announced to add such links.',
-  'The 75 event classes of the event typology and the 15 entity classes (commodity, ship type, ...): they are in the annotation pages of the scans, not in the index; the index has 7 entity types and 28 older event types (annotation_tokens shows whether that has changed).',
-  'Document-level professions: professionIdPaths is empty in the current index; professions are found through the role concepts on person words.',
+  'The participants of an event (who did what to whom, where): the index marks the words that express an event with its class; it does not hold the roles.',
+  'Document-level professions: the index has none (professionIdPaths is empty); occupations are found in the text, with profession:.',
   'Pages and languages per page: the index holds documents with a scan count and the languages of each document, not pages.',
 ];
 
-type Args = { annotation_types?: boolean; annotation_tokens?: boolean; estimate_mentions?: boolean; sample_size?: number };
+type Args = { annotation_classes?: boolean; estimate_mentions?: boolean; sample_size?: number };
 
 export function registerCorpusStatistics(server: McpServer) {
   server.registerTool(
@@ -85,10 +96,9 @@ export function registerCorpusStatistics(server: McpServer) {
     {
       title: 'Statistics of the Globalise data',
       description:
-        'Live overview figures of the whole dataset: documents, scans, inventories and date range; how many documents have a place of writing, document type, place tags, linked places and role concepts; the number of records per kind of reference data (persons, places, ships, organisations, polities, concepts per vocabulary); person records with occupation/status/identity. Optionally documents per annotation type, and sample-based estimates of the number of tagged and linked mentions. Also lists what cannot be computed yet. Use for "how much is in Globalise" questions and to put other counts in proportion.',
+        'Live overview figures of the whole dataset: documents, scans, inventories and date range; how many documents have a place of writing, document type, translation, tagged names and mentions linked to places, persons, ships, organisations, polities and concepts, and events; the number of records per kind of reference data (persons, places, ships, organisations, polities, concepts per vocabulary); person records with occupation/status/identity. Optionally documents per class of what is tagged and per event class, and sample-based estimates of the number of tagged and linked mentions. Also lists what cannot be computed yet. Use for "how much is in Globalise" questions and to put other counts in proportion.',
       inputSchema: {
-        annotation_types: z.boolean().default(false).describe('Also count documents per annotation type (Place, Person, Payment, Attack, ...).'),
-        annotation_tokens: z.boolean().default(false).describe('Also list every kind of token in the annotated text (ner, event, placeId, personId, and any a newer index adds), with example values and how often each occurs in a random sample of documents. Use it to see what the text can be searched by (annotation:<key>:<value>).'),
+        annotation_classes: z.boolean().default(false).describe('Also count documents per class of what is tagged (name of a person, occupation, commodity, ...: 15 classes) and per event class of the event ontology (75 classes in 7 categories).'),
         estimate_mentions: z.boolean().default(false).describe('Also estimate the number of tagged and linked mentions (not documents) from a random sample; slower.'),
         sample_size: z.number().int().min(50).max(500).default(200).describe('Documents per sample for mention estimates.'),
       },
@@ -97,7 +107,10 @@ export function registerCorpusStatistics(server: McpServer) {
     safe(async (args: Args) => {
       const documentKeys = Object.keys(DOCUMENT_COUNTS);
       const personKeys = Object.keys(PERSON_COUNTS);
-      const types = args.annotation_types ? [...ANNOTATION_TYPES] : [];
+      const classes = args.annotation_classes ? (Object.keys(ENTITY_CLASSES) as EntityClass[]) : [];
+      const categories = args.annotation_classes ? (Object.keys(EVENT_CATEGORIES) as EventCategory[]) : [];
+      const events = args.annotation_classes ? EVENT_TYPES : [];
+      const tokenCount = (token: string) => ({ index: 'documents' as const, body: countBody({ term: { [TEXT]: token } }) });
 
       const [overview, counts, schemes, places] = await Promise.all([
         esSearch('documents', {
@@ -116,7 +129,9 @@ export function registerCorpusStatistics(server: McpServer) {
           ...documentKeys.map((key) => ({ index: 'documents' as const, body: countBody(DOCUMENT_COUNTS[key]) })),
           ...REFERENCE_INDICES.map(([, index]) => ({ index, body: countBody({ match_all: {} }) })),
           ...personKeys.map((key) => ({ index: 'persons' as const, body: countBody(PERSON_COUNTS[key]) })),
-          ...types.map((type) => ({ index: 'documents' as const, body: countBody({ term: { [TEXT]: annotationToken(type) } }) })),
+          ...classes.map((entityClass) => tokenCount(classToken(entityClass))),
+          ...categories.map((category) => tokenCount(categoryToken(category))),
+          ...events.map((event) => tokenCount(eventToken(event.type))),
         ]),
         conceptSchemes(),
         placeFigures().catch(() => null),
@@ -147,8 +162,10 @@ export function registerCorpusStatistics(server: McpServer) {
         const n = next();
         persons[key] = { persons: n, percent_of_persons: share(n, reference.persons ?? 0) };
       }
-      const byType = types.map((type) => ({ type, documents: next() })).filter((t) => t.documents);
-      byType.sort((a, b) => (b.documents ?? 0) - (a.documents ?? 0));
+      const byCount = <T extends { documents: number | null }>(rows: T[]) => rows.filter((row) => row.documents).sort((a, b) => (b.documents ?? 0) - (a.documents ?? 0));
+      const byClass = byCount(classes.map((entityClass) => ({ class: entityClass, what: ENTITY_CLASSES[entityClass], documents: next() })));
+      const byCategory = byCount(categories.map((category) => ({ category: EVENT_CATEGORIES[category].label, documents: next() })));
+      const byEvent = byCount(events.map((event) => ({ event: event.type, label: event.label, category: EVENT_CATEGORIES[event.category].label, static: event.isState, documents: next() })));
 
       const aggs = overview.aggregations ?? {};
       const settlements = countParts((aggs.settlements?.buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) })));
@@ -163,7 +180,7 @@ export function registerCorpusStatistics(server: McpServer) {
         documents,
         documents_per_place_of_writing: settlements.map((p) => ({ settlement: p.value, documents: p.count })),
         documents_per_language: (aggs.languages?.buckets ?? []).map((b: any) => ({ code: b.key, language: languageName(String(b.key)), documents: b.doc_count })),
-        ...(byType.length ? { documents_per_annotation_type: byType } : {}),
+        ...(byClass.length ? { documents_per_class: byClass, documents_per_event_category: byCategory, documents_per_event_class: byEvent } : {}),
         reference_records: reference,
         concepts_per_vocabulary: schemes.sort((a, b) => b.concepts - a.concepts).map((s) => ({ id: s.id, vocabulary: s.label, concepts: s.concepts })),
         person_records: {
@@ -174,14 +191,12 @@ export function registerCorpusStatistics(server: McpServer) {
         ...(places ? { place_records: places } : {}),
       };
 
-      if (args.annotation_tokens) result.annotation_tokens = await tokenInventory(args.sample_size ?? 200).catch((error: unknown) => ({ error: String(error instanceof Error ? error.message : error) }));
-
       if (args.estimate_mentions) {
         const sampleSize = args.sample_size ?? 200;
         const estimates: Record<string, unknown> = {};
         for (const [key, def] of Object.entries(MENTION_ESTIMATES)) {
           const docs = countOf((await esMsearch([{ index: 'documents', body: countBody(def.query) }]))[0]);
-          const estimate = docs ? await countEstimate(def.query, def.query, docs, sampleSize) : null;
+          const estimate = docs ? await countEstimate(def.query, docs, sampleSize) : null;
           estimates[key] = {
             what: def.description,
             documents: docs,
@@ -192,7 +207,7 @@ export function registerCorpusStatistics(server: McpServer) {
         }
         result.mentions = {
           ...estimates,
-          method: `Estimated per figure from a random sample of ${sampleSize} documents containing the tag (mean mentions per document × documents). Mention counts are skewed, so intervals are approximate. Ratios between figures (e.g. linked place tags ÷ place tags) are rough.`,
+          method: `Estimated per figure from a random sample of ${sampleSize} documents containing the tag (mean mentions per document × documents). Mention counts are skewed, so intervals are approximate. Ratios between figures (e.g. linked persons ÷ person names) are rough.`,
         };
       }
 
@@ -234,55 +249,7 @@ async function placeFigures() {
     linked_in_text_with_coordinates: linked.filter((n) => n.point).length,
     linked_in_text_part_of_another_place: linked.filter((n) => n.parents.length).length,
     most_mentioned: [...linked].sort((a, b) => b.documents - a.documents).slice(0, 10).map((n) => ({ id: n.id, label: n.label, documents: n.documents })),
-    note: 'linked_in_text = records that at least one text mention is linked to (placeId). Modern administrative regions (NEW_ADMIN_…) are records of their own but are never linked in the text; they are found through the places within them. part_of_another_place is read from the hierarchy paths in the object indices.',
+    note: 'linked_in_text = records that at least one text mention is linked to (place:<id>). Modern administrative regions (NEW_ADMIN_…) are records of their own but are never linked in the text; they are found through the places within them. part_of_another_place is read from the hierarchy paths in the object indices.',
     index_version: graph.indexVersion,
-  };
-}
-
-/**
- * Every kind of token in the annotated text, from a random sample of documents: what the text can
- * be searched by. Follows the index as it changes (a newer index adds keys), without a code change.
- */
-async function tokenInventory(sampleSize: number) {
-  const data = await esSearch<{ annotatedText?: string }>('documents', {
-    // Whole texts: a few dozen documents, so that a sample with a very long one still fits.
-    size: Math.min(sampleSize, 40),
-    _source: [TEXT],
-    query: { function_score: { query: { match_all: {} }, random_score: { seed: 20_261_209, field: '_seq_no' }, boost_mode: 'replace' } },
-  });
-  const keys = new Map<string, { words: number; documents: Set<string>; values: Map<string, number> }>();
-  let words = 0;
-  for (const hit of data.hits.hits) {
-    for (const segment of parseWords(String(hit._source.annotatedText ?? ''))) {
-      if (typeof segment === 'string') continue;
-      words += 1;
-      const tokens: Array<[string, string]> = [
-        ...segment.types.map((type): [string, string] => [annotationToken(type).split(':')[0], type]),
-        ...(segment.placeId ? [['placeId', segment.placeId] as [string, string]] : []),
-        ...(segment.roleId ? [['personId', segment.roleId] as [string, string]] : []),
-        ...Object.entries(segment.tokens).flatMap(([key, values]) => values.map((value): [string, string] => [key, value])),
-      ];
-      for (const [key, value] of tokens) {
-        const entry = keys.get(key) ?? { words: 0, documents: new Set<string>(), values: new Map<string, number>() };
-        entry.words += 1;
-        entry.documents.add(hit._id);
-        entry.values.set(value, (entry.values.get(value) ?? 0) + 1);
-        keys.set(key, entry);
-      }
-    }
-  }
-  return {
-    sampled_documents: data.hits.hits.length,
-    tagged_words_in_sample: words,
-    keys: [...keys.entries()]
-      .sort((a, b) => b[1].words - a[1].words)
-      .map(([key, entry]) => ({
-        key,
-        tagged_words: entry.words,
-        documents_in_sample: entry.documents.size,
-        distinct_values: entry.values.size,
-        most_frequent_values: [...entry.values.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([value, count]) => ({ value, count })),
-      })),
-    how_to_search: 'annotation:<key>:<value> in search_documents searches a token as written (case matters; wildcards allowed, e.g. annotation:placeId:GLOB2_*). ner and event values are annotation types: annotation:Place, annotation:Payment.',
   };
 }

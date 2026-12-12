@@ -47,13 +47,33 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['search_reference_data', { query: 'Amsterdam', kinds: ['places'], limit: 3 }],
   ['search_reference_data', { query: 'koopman', kinds: ['concepts', 'persons'], limit: 3 }],
   ['search_documents', { query: '(place:GLOB2_937 timmerman)~10', page_size: 2, snippets_per_document: 2 }, documentsLink({ pills: ['@{place|place%3AGLOB2_937|'], text: 'timmerman)~10' })],
+  // A typed label stays as it is typed; an id is the record itself, as a pill of the portal.
   ['search_documents', { query: '(amsterdam apeldoorn)~5 profession:scheepstimmerman', page_size: 1 }, (r) =>
-    r.search_on_globalise_nl?.url === 'https://globalise.nl/search?q=%28amsterdam+apeldoorn%29%7E5+%40%7Bprofession%7Cthesaurus%253Aa9c41960-a8b5-4e96-95bb-68f8f22e35ef%7Cship%2520carpenter%7D'
+    r.search_on_globalise_nl?.url === 'https://globalise.nl/search?q=%28amsterdam+apeldoorn%29%7E5+profession%3Ascheepstimmerman'
       ? portalLink(r.search_on_globalise_nl)
       : `url differs from the portal's own: ${r.search_on_globalise_nl?.url}`],
+  ['search_documents', { query: 'profession:a9c41960-a8b5-4e96-95bb-68f8f22e35ef', page_size: 1 }, documentsLink({ pills: ['@{profession|thesaurus%3Aa9c41960-a8b5-4e96-95bb-68f8f22e35ef|ship%20carpenter}'] })],
   ['search_documents', { query: 'peper', settlement: 'Malabar', year_from: 1700, year_to: 1710, page_size: 2, sort: 'date_asc' }, documentsLink({ text: 'peper settlement:Malabar year:1700-1710' })],
   ['search_documents', { entities: ['gzm_ship0511'], page_size: 2 }, documentsLink({ pills: ['@{ship|ship%3Agzm_ship0511|'] })],
-  // The documents index of 9 December 2026: the translation, languages, joined settlements, document types, narrower occupations.
+  // The documents index of 10 December 2026: mentions linked to persons, classes, the event ontology, NOT IN.
+  ['search_documents', { query: 'person:Person_26454', page_size: 2, snippets_per_document: 2 }, (r) =>
+    documentsLink({ pills: ['@{person|person%3APerson_26454|Hendrick%20Swaardecroon}'] })(r) ??
+    (r.results?.some((d: any) => d.snippets?.some((t: string) => /«\[[^\]]+\]\{per_name person:Person_26454\}»/.test(t))) ? null : `no marked mention of the person: ${JSON.stringify(r.results?.[0]?.snippets)}`)],
+  ['search_documents', { query: '(person:Person_26454 event:Arriving)~10 commodity:nagelen', page_size: 1 }, documentsLink({ text: 'event:Arriving)~10 commodity:nagelen' })],
+  ['search_documents', { query: 'batavia NOT IN place origin:javaan', page_size: 1, snippets_per_document: 1 }, (r) => (r.total === 0 ? 'nothing found' : documentsLink({ text: 'batavia NOT IN place:* origin:javaan' })(r))],
+  ['count_mentions', { query: 'person:"Hendrick Swaardecroon"', year_from: 1700, year_to: 1702 }, (r) =>
+    (r.spellings_found?.some((s: any) => /hendri[c]?k swaardecroon/.test(s.spelling)) ? null : `a name of two words is not one mention: ${JSON.stringify(r.spellings_found?.slice(0, 3))}`)],
+  // A record by the links of Globalise, or by its names as well: both are reported, the user chooses.
+  ['search_documents', { entities: ['ORG_1'], year_from: 1700, year_to: 1701, page_size: 1, places_per_document: 0 }, (r) =>
+    (r.record_matching?.used === 'links' && r.record_matching.documents_found.links_and_names > r.record_matching.documents_found.links && /ask/i.test(r.record_matching.ask_the_user ?? '')
+      ? documentsLink({ pills: ['@{organisation|group%3AORG_1|'] })(r)
+      : `no choice between links and names: ${JSON.stringify(r.record_matching)?.slice(0, 300)}`)],
+  ['count_mentions', { entities: ['ORG_1'], match_records: 'links_and_names', year_from: 1700, year_to: 1700, max_exact_documents: 50, sample_size: 50 }, (r) =>
+    (r.record_matching?.used === 'links_and_names' && r.documents_matching === r.record_matching.documents_found.links_and_names
+      ? documentsLink({ text: 'organisation:(@{organisation|group%3AORG_1|' })(r)
+      : `the search is not the one with names: ${r.documents_matching} ${JSON.stringify(r.record_matching?.documents_found)}`)],
+  ['get_record', { id: 'Person_26454' }, (r) => (r.corpus_usage?.documents_with_a_linked_mention > 0 ? null : `no linked mentions: ${JSON.stringify(r.corpus_usage)}`)],
+  // The translation, languages, joined settlements, document types, narrower occupations.
   ['search_documents', { query: 'translation:((pepper cloves)~5) place:GLOB2_894', page_size: 3, snippets_per_document: 2 }, (r) =>
     documentsLink({ text: 'translation:((pepper cloves)~5)' })(r) ??
     (!r.results?.some((d: any) => d.translation_snippets?.some((t: any) => /«/.test(t.text))) ? 'no marked translation snippet' : null) ??
@@ -62,20 +82,22 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     (typeof r.total === 'number' && r.total > 0) || String(r.total).endsWith('+') ? (r.results?.[0]?.document_types?.length ? null : 'no document_types') : `no letters from Ternate: ${r.total}`],
   ['search_documents', { query: 'compagnie', language: 'French', settlement: 'Jambi', page_size: 1, count_mentions: false }, documentsLink({ text: 'language:French' })],
   ['search_documents', { query: 'profession:"military occupations" batavia', page_size: 1, snippets_per_document: 1 }, (r) =>
-    (r.query_interpretation ?? []).some((q: any) => /concepts below it/.test(q.method ?? '')) ? null : 'profession not expanded to narrower concepts'],
+    (r.query_interpretation ?? []).some((q: any) => /with the \d+ concept\(s\) below/.test(q.method ?? '')) ? null : 'profession not expanded to narrower concepts'],
   ['count_mentions', { entities: ['GLOB_479'], year_from: 1700, year_to: 1705, top_documents: 2 }],
   ['analyze_distribution', { query: 'slaven', dimensions: ['settlement', 'language'], top: 5 }, (r) =>
     (r.distributions?.language?.[0]?.label === 'Dutch' ? null : `first language is not Dutch: ${JSON.stringify(r.distributions?.language?.[0])}`)],
   ['map_documents', { query: 'peper', points: 'places_of_writing' }, (r) => (r.places?.length > 5 && r.places[0].settlement ? null : 'no places of writing on the map')],
-  ['corpus_statistics', { annotation_tokens: true, sample_size: 50 }, (r) =>
-    (r.annotation_tokens?.keys ?? []).some((k: any) => k.key === 'ner') ? null : `no ner tokens: ${JSON.stringify(r.annotation_tokens)?.slice(0, 200)}`],
-  ['analyze_distribution', { query: 'annotation:Attack', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:Attack' })],
-  ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: '(peper OR peeper) year:1700-1710' })],
+  ['corpus_statistics', { annotation_classes: true }, (r) =>
+    (r.documents_per_class?.some((c: any) => c.class === 'per_name') && r.documents_per_event_class?.some((e: any) => e.event === 'Arriving') && r.documents?.with_linked_person?.documents > 0
+      ? null
+      : `no classes, events or linked persons: ${JSON.stringify(r.documents)?.slice(0, 200)}`)],
+  ['analyze_distribution', { query: 'event:aanval', dimensions: ['decade', 'settlement', 'document_type'], top: 5 }, documentsLink({ text: 'event:aanval' })],
+  ['count_mentions', { query: 'peper OR peeper', year_from: 1700, year_to: 1710 }, documentsLink({ text: 'peper OR peeper year:1700-1710' })],
   ['explore_places', { place: 'GLOB2_1010', nearby_km: 20, limit: 5 }],
   ['map_documents', { query: 'slaven', region: { near: 'GLOB2_894', radius_km: 60 }, max_places: 20 }, documentsLink({ text: 'slaven', notInLink: /region/ })],
   ['explore_places', { region: { within: 'Kerala' }, limit: 5 }],
   ['search_documents', { query: 'peper', region: { near: 'GLOB2_894', radius_km: 50 }, year_from: 1700, year_to: 1710, page_size: 2 }],
-  ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }, (r) => (r.search_on_globalise_nl?.query === 'peper' ? portalLink(r.search_on_globalise_nl, { notInLink: /proximity/ }) : `query is not peper: ${r.search_on_globalise_nl?.query}`)],
+  ['search_documents', { query: '(within:"Kerala" peper)~10', page_size: 2 }, (r) => (r.search_on_globalise_nl?.query === 'peper' ? portalLink(r.search_on_globalise_nl, { notInLink: /within:Kerala/ }) : `query is not peper: ${r.search_on_globalise_nl?.query}`)],
   ['analyze_distribution', { query: 'peper', region: { bbox: { south: -9, west: 105, north: -5, east: 115 } }, dimensions: ['place'], top: 5 }],
   ['get_record', { id: 'GLOB2_937' }],
   ['get_record', { id: 'Person_100901' }],

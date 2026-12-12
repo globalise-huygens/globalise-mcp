@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config, INDICES } from '../config.ts';
 import { conceptLabels, conceptPaths, conceptRecord, conceptSchemes, resolveConceptInput, type ConceptRef } from '../globalise/concepts.ts';
+import { tokenTerm } from '../globalise/compile.ts';
+import { conceptToken } from '../globalise/documentFields.ts';
 import { conceptClause } from '../globalise/records.ts';
 import { esMsearch } from '../globalise/es.ts';
 import { objectCardUrl, uriFor } from '../globalise/ids.ts';
@@ -15,7 +17,7 @@ const MAX_COUNTED = 300;
 type Usage = {
   concepts_below?: number;
   persons?: { occupation?: number; status?: number; identity?: number };
-  documents?: { role_tag?: number; profession?: number; document_type?: number };
+  documents?: { linked_in_text?: number; document_type?: number };
 };
 
 export function registerBrowseConcepts(server: McpServer) {
@@ -24,7 +26,7 @@ export function registerBrowseConcepts(server: McpServer) {
     {
       title: 'Browse the thesaurus hierarchy',
       description:
-        'Shows the Globalise thesaurus as a tree. Without concept: the vocabularies (occupations, statuses, ethnic/religious/caste categories, commodities, document types, place types, ...). With a concept (id or label) or vocabulary id: its labels, definition, every path from a top concept down to it (a concept can sit under several broader concepts), broader and narrower concepts, each with how often it is used: persons with it as occupation/status/identity, and documents with it as role tag, profession or document type (narrower concepts included, except role tags). Use the ids in analyze_persons (under, filters), search_reference_data, search_documents and analyze_distribution.',
+        'Shows the Globalise thesaurus as a tree. Without concept: the vocabularies (occupations, statuses, ethnic/religious/caste categories, commodities, document types, place types, ...). With a concept (id or label) or vocabulary id: its labels, definition, every path from a top concept down to it (a concept can sit under several broader concepts), broader and narrower concepts, each with how often it is used: persons with it as occupation/status/identity, and documents with a word linked to it in the text, or with it as document type (narrower concepts included, except for the links in the text). Use the ids in analyze_persons (under, filters), search_reference_data, search_documents and analyze_distribution.',
       inputSchema: {
         concept: z.string().optional().describe('Concept or vocabulary id, URI or label (e.g. "Militaire beroepen", "soldaat"). Empty: list the vocabularies.'),
         offset: z.number().int().min(0).default(0),
@@ -77,12 +79,12 @@ export function registerBrowseConcepts(server: McpServer) {
         offset,
         order: countAll ? 'most used first (persons + documents)' : 'thesaurus order; too many to sort by use',
         notes: [
-          'Person and document counts include narrower concepts, except role_tag, which counts documents tagging exactly this concept. Omitted counts are zero.',
+          'Person counts and document_type include narrower concepts. linked_in_text counts the documents with a word linked to exactly this concept (search_documents with concept:<id> also finds the concepts below it). Omitted counts are zero.',
           'A concept can sit under several broader concepts (see paths_from_top_concept), so counts of siblings can overlap. A path can run through a top concept of another vocabulary.',
         ],
         provenance: provenance(
           [record.uri, `${config.searchBase}/${INDICES.persons}/_search`, `${config.searchBase}/${INDICES.documents}/_search`],
-          [CAVEATS.referenceData, CAVEATS.roles, 'Document counts are numbers of documents, not of mentions.'],
+          [CAVEATS.referenceData, CAVEATS.concepts, 'Document counts are numbers of documents, not of mentions.'],
           [await indexVersion('concepts'), await indexVersion('persons'), await indexVersion('documents')],
         ),
       });
@@ -116,8 +118,7 @@ async function usageOf(concepts: ConceptRef[]): Promise<Map<string, Usage>> {
       body: {
         size: 0,
         aggs: {
-          role_tag: filters((id) => ({ term: { annotatedText: `personId:${id}` } })),
-          profession: filters((id) => ({ match_phrase: { professionIdPaths: id } })),
+          linked_in_text: filters((id) => tokenTerm(conceptToken(id))),
           document_type: filters((id) => ({ match_phrase: { documentTypeIdPaths: id } })),
         },
       },
@@ -143,7 +144,7 @@ async function usageOf(concepts: ConceptRef[]): Promise<Map<string, Usage>> {
       const usage: Usage = {
         ...(below && below > 1 ? { concepts_below: below - 1 } : {}),
         persons: compact({ occupation: count(personCounts, 'occupation', c.id), status: count(personCounts, 'status', c.id), identity: count(personCounts, 'identity', c.id) }),
-        documents: compact({ role_tag: count(documentCounts, 'role_tag', c.id), profession: count(documentCounts, 'profession', c.id), document_type: count(documentCounts, 'document_type', c.id) }),
+        documents: compact({ linked_in_text: count(documentCounts, 'linked_in_text', c.id), document_type: count(documentCounts, 'document_type', c.id) }),
       };
       if (!usage.persons) delete usage.persons;
       if (!usage.documents) delete usage.documents;

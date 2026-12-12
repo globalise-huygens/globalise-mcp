@@ -6,7 +6,8 @@ import { esSearch, type EsQuery } from '../globalise/es.ts';
 import { localId, objectCardUrl, uriFor, wayLeaves } from '../globalise/ids.ts';
 import { placeGraph, placeName, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
 import { conceptClause, displayName, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
-import { portalSearch, type Pill } from '../globalise/portalSearch.ts';
+import { portalSearch } from '../globalise/portalSearch.ts';
+import type { Pill } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 const CONCEPT_DIMENSIONS = ['occupation', 'status', 'identity', 'relation'] as const;

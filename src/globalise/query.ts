@@ -1,630 +1,569 @@
-// The query language of the Globalise "search everything" prototype (globalise-search/unified),
-// ported to TypeScript for the documents index. Pure functions: no network.
+// The query language of the search page of the Globalise portal (globalise.nl/search), read into
+// a query tree. Follows packages/searchfield/src/lucene of globalise-research-portal-experimental
+// (the grammar and its tree) and "Query language" in its MANUAL.md. Pure functions: no network.
 //
-//   words, "exact phrases", wildcards (timmer*), fuzzy (timmerman~1)
-//   AND / OR / NOT and parentheses
-//   proximity: (amsterdam timmerman)~5, also with fields: (place:GLOB2_937 koopman)~10
-//   fields: place: within: role: profession: concept: annotation: documenttype: title: settlement:
-//           language: archive: inventory: year: person: ship: organisation: polity:
-//   translation:( … ): what is between the brackets is searched in the English translation
+//   words, "exact phrases", "loose phrases"~2, wildcards (slav*, p?ard), fuzzy (paerd~1), /regex/
+//   AND, OR, NOT and brackets; terms next to each other all have to be found
+//   ( … )~N: terms within N words of each other, also fields: (place:Batavia event:Arriving)~5
+//   field:value, field:"a phrase", field:(a OR b), field:* (any)
+//   x NOT IN field: a word where it is not tagged as one
+//   @{field|id|label}: a record picked in the search bar of the portal (a "pill")
 //
-// How the index writes its fields and tokens is in documentFields.ts.
+// The operators bind, from tight to loose: NOT, NOT IN, AND, OR, and then the space between terms,
+// so `paard OR ezel zadel` is `(paard OR ezel) AND zadel`. The fields and how the index searches
+// them are in documentFields.ts; compile.ts turns a tree into an Elasticsearch query.
 
-import {
-  annotationToken,
-  annotationTypesOf,
-  DATE_BEGIN,
-  DATE_END,
-  escapeWildcard,
-  hasPart,
-  isRawToken,
-  languageCode,
-  TEXT_FIELD,
-  TRANSLATION_FIELD,
-} from './documentFields.ts';
-import { anyPlaceClause, anyPlaceSpan, MAX_SPAN_PLACES } from './places.ts';
-
-export { ANNOTATION_TYPES, canonicalAnnotationType } from './documentFields.ts';
-
-const TEXT = TEXT_FIELD;
-
-export type FieldKey =
-  | 'place'
-  | 'within'
-  | 'person'
-  | 'ship'
-  | 'organisation'
-  | 'polity'
-  | 'role'
-  | 'profession'
-  | 'concept'
-  | 'annotation'
-  | 'documenttype'
-  | 'title'
-  | 'settlement'
-  | 'language'
-  | 'archive'
-  | 'inventory'
-  | 'year';
-
-const ALIASES: Record<string, FieldKey> = {
-  place: 'place', location: 'place', plaats: 'place',
-  within: 'within', region: 'within', regio: 'within', binnen: 'within',
-  person: 'person', name: 'person', personname: 'person', persoon: 'person',
-  ship: 'ship', schip: 'ship',
-  organisation: 'organisation', organization: 'organisation', org: 'organisation', group: 'organisation',
-  polity: 'polity', rijk: 'polity',
-  role: 'role', mention: 'role', rol: 'role',
-  profession: 'profession', occupation: 'profession', beroep: 'profession',
-  concept: 'concept', thesaurus: 'concept',
-  annotation: 'annotation', ann: 'annotation', type: 'annotation', event: 'annotation', tag: 'annotation',
-  documenttype: 'documenttype', doctype: 'documenttype',
-  title: 'title', titel: 'title',
-  settlement: 'settlement',
-  language: 'language', lang: 'language', taal: 'language',
-  archive: 'archive', ead: 'archive', series: 'archive',
-  inventory: 'inventory', inv: 'inventory', invnr: 'inventory',
-  year: 'year', date: 'year', jaar: 'year',
-};
-
-/** Fields whose clause goes in the scored part of the query (they say *where* in the text). */
-const SCORED = new Set<FieldKey>(['place', 'within', 'person', 'ship', 'organisation', 'polity', 'role', 'annotation']);
-
-export interface Chip {
-  fieldKey: FieldKey;
-  value: string;
-  /** Resolved record or concept id, when known. */
-  id?: string;
-  /** Every recorded spelling of a named entity (persons, ships, organisations, polities). */
-  variants?: string[];
-  /** within: the place ids of the region that occur in the text; profession/concept: the concept and those below it. */
-  ids?: string[];
-}
-
-export type ProxItem =
-  | { kind: 'word'; text: string; fuzzy: string | null }
-  | { kind: 'phrase'; text: string }
-  | ({ kind: 'field' } & Chip);
+import { anyTokens, fieldOf, findEventToken, findField, isPositional, type FieldDefinition } from './documentFields.ts';
 
 export type Node =
-  | { t: 'words'; words: string[] }
-  | { t: 'field'; chip: Chip }
-  | { t: 'prox'; slop: number; items: ProxItem[] }
-  | { t: 'not'; inner: Node }
-  /** translation:( … ): the inner query searched in the English translation, which has no annotations. */
-  | { t: 'translation'; inner: Node | null; source: string }
-  | { t: 'and' | 'or'; parts: Node[] };
+  | { type: 'term'; value: string }
+  | { type: 'phrase'; value: string; slop?: number }
+  /** A word with `*` or `?`: the value is the pattern. */
+  | { type: 'wildcard'; value: string }
+  | { type: 'fuzzy'; value: string; distance?: number }
+  | { type: 'regex'; value: string }
+  | { type: 'and' | 'or'; clauses: Node[] }
+  | { type: 'not'; clause: Node }
+  | { type: 'field'; field: string; clause: Node }
+  /** `ship:*`: any mention of the kind of the field, or any document with a value in it. */
+  | { type: 'any'; field: string }
+  | { type: 'year'; from: number; to: number }
+  /** A specific record or concept: its key in its index (place:GLOB2_894, thesaurus:<id>) and its label. */
+  | { type: 'entity'; field: string; id: string; label: string }
+  | { type: 'proximity'; clauses: Node[]; distance: number }
+  | { type: 'not-in'; clause: Node; container: Node };
 
-type Token =
-  | { type: 'LPAREN' | 'RPAREN' | 'AND' | 'OR' | 'NOT' }
-  | { type: 'PROX'; slop: number; items: ProxItem[] }
-  | { type: 'WORD'; text: string }
-  | { type: 'FIELD'; fieldKey: FieldKey; value: string }
-  | { type: 'TRANSLATION'; inner: string };
+export type Text = Extract<Node, { type: 'term' | 'phrase' | 'wildcard' | 'fuzzy' | 'regex' }>;
 
-const TRANSLATION_PREFIX = /^(?:translation|vertaling)\s*:\s*/i;
-
-/** translation:( … ), translation:word or translation:"a phrase", read from position i. */
-function readTranslation(input: string, i: number): { inner: string; next: number } | null {
-  const prefix = TRANSLATION_PREFIX.exec(input.slice(i));
-  if (!prefix) return null;
-  const j = i + prefix[0].length;
-  if (input[j] === '(') {
-    const close = findMatchingParen(input, j);
-    return close === -1 ? { inner: input.slice(j + 1), next: input.length } : { inner: input.slice(j + 1, close), next: close + 1 };
-  }
-  if (input[j] === '"') {
-    const end = input.indexOf('"', j + 1);
-    return end === -1 ? { inner: input.slice(j), next: input.length } : { inner: input.slice(j, end + 1), next: end + 1 };
-  }
-  const word = /^[^\s()]*/.exec(input.slice(j))?.[0] ?? '';
-  return { inner: word, next: j + word.length };
+export interface Parsed {
+  tree: Node | null;
+  /** What was read in another way than it is written (searched, with a note). */
+  notes: string[];
 }
 
-// --- Tokenizer ----------------------------------------------------------------------------
+// A character of a word: anything but white space and the signs of the language.
+const WORD = String.raw`[^\s()\[\]{}"/~^:\\@,]`;
+const WORD_RE = new RegExp(String.raw`^(?:${WORD}|\\.)+`, 's');
+const OPERATOR_RE = new RegExp(String.raw`^(AND|OR|NOT)(?!${WORD}|\\|:)`);
+const IN_RE = new RegExp(String.raw`^\s+IN(?!${WORD}|\\|:)`);
+const PILL_RE = /^@\{([^|}]+)\|([^|}]+)\|([^}]+)\}/;
 
-function findMatchingParen(input: string, start: number): number {
-  let depth = 0;
-  for (let i = start; i < input.length; i += 1) {
-    const ch = input[i];
-    if (ch === '"') {
-      const end = input.indexOf('"', i + 1);
-      i = end === -1 ? input.length : end;
-    } else if (ch === '(') depth += 1;
-    else if (ch === ')') {
-      depth -= 1;
-      if (depth === 0) return i;
+// Fields of this server before it took the query language of the portal: what to write now.
+const FORMER_FIELDS: Record<string, string> = {
+  annotation: 'For an event write event:<class>; for any mention of a kind person:*, place:*, ship:*.',
+  role: 'For an occupation write profession:<label or id>; also status:, identity:, attribute:.',
+};
+
+const unescape = (text: string) => text.replace(/\\(.)/gs, '$1');
+const hasPattern = (raw: string) => /(^|[^\\])(\\\\)*[*?]/.test(raw);
+
+const all = (clauses: Node[]): Node | null => (clauses.length === 0 ? null : clauses.length === 1 ? clauses[0] : { type: 'and', clauses });
+
+function join(type: 'and' | 'or', left: Node | null, right: Node | null): Node | null {
+  if (!left || !right) return left ?? right;
+  return { type, clauses: [...(left.type === type ? left.clauses : [left]), ...(right.type === type ? right.clauses : [right])] };
+}
+
+class Parser {
+  private i = 0;
+  readonly notes: string[] = [];
+  private readonly src: string;
+
+  constructor(src: string) {
+    this.src = src;
+  }
+
+  private rest(): string {
+    return this.src.slice(this.i);
+  }
+
+  // White space, and commas, which are ignored.
+  private skip(): void {
+    while (this.i < this.src.length && /[\s,]/.test(this.src[this.i])) this.i += 1;
+  }
+
+  private operator(): { op: 'AND' | 'OR' | 'NOT' | 'NOT IN'; end: number } | null {
+    this.skip();
+    const match = OPERATOR_RE.exec(this.rest());
+    if (!match) return null;
+    const end = this.i + match[0].length;
+    const into = match[1] === 'NOT' ? IN_RE.exec(this.src.slice(end)) : null;
+    return into ? { op: 'NOT IN', end: end + into[0].length } : { op: match[1] as 'AND' | 'OR' | 'NOT', end };
+  }
+
+  private take(op: 'AND' | 'OR' | 'NOT' | 'NOT IN'): boolean {
+    const found = this.operator();
+    if (found?.op !== op) return false;
+    this.i = found.end;
+    return true;
+  }
+
+  /** The whole query; a closing bracket without an opening one is left out. */
+  query(): Node | null {
+    let tree: Node | null = null;
+    for (;;) {
+      tree = join('and', tree, this.sequence());
+      if (this.i >= this.src.length) return tree;
+      this.i += 1;
     }
   }
-  return -1;
-}
 
-function readFieldValue(input: string, i: number): { fieldKey: FieldKey; value: string; next: number } | null {
-  const fieldMatch = /^([A-Za-z]+)\s*:\s*/.exec(input.slice(i));
-  const fieldKey = fieldMatch ? ALIASES[fieldMatch[1].toLowerCase()] : undefined;
-  if (!fieldMatch || !fieldKey) return null;
-  let j = i + fieldMatch[0].length;
-  let value: string;
-  if (input[j] === '"') {
-    const end = input.indexOf('"', j + 1);
-    value = end === -1 ? input.slice(j + 1) : input.slice(j + 1, end);
-    j = end === -1 ? input.length : end + 1;
-  } else {
-    value = /^[^\s()]*/.exec(input.slice(j))?.[0] ?? '';
-    j += value.length;
-  }
-  return { fieldKey, value, next: j };
-}
-
-function tokenizeProximityItems(input: string): ProxItem[] {
-  const items: ProxItem[] = [];
-  let i = 0;
-  while (i < input.length) {
-    if (/\s/.test(input[i])) {
-      i += 1;
-      continue;
+  /** Terms after each other, up to a closing bracket or the end: all of them. */
+  sequence(): Node | null {
+    const clauses: Node[] = [];
+    for (;;) {
+      this.skip();
+      if (this.i >= this.src.length || this.src[this.i] === ')') break;
+      const before = this.i;
+      const node = this.or();
+      if (node) clauses.push(node);
+      // A sign that is nothing here (a stray ~, :, / or bracket of another kind) is left out.
+      if (this.i === before) this.i += 1;
     }
-    const field = readFieldValue(input, i);
+    return all(clauses);
+  }
+
+  private or(): Node | null {
+    let left = this.and();
+    while (this.take('OR')) left = join('or', left, this.and());
+    return left;
+  }
+
+  private and(): Node | null {
+    let left = this.notIn();
+    while (this.take('AND')) left = join('and', left, this.notIn());
+    return left;
+  }
+
+  private notIn(): Node | null {
+    let left = this.not();
+    while (this.take('NOT IN')) {
+      const container = this.container();
+      if (!left) throw new Error('Put a term before NOT IN, as in batavia NOT IN place.');
+      left = { type: 'not-in', clause: left, container };
+    }
+    return left;
+  }
+
+  // What follows NOT IN: a field by its name (place), any of it (place:*) or with a value.
+  private container(): Node {
+    this.skip();
+    const word = WORD_RE.exec(this.rest());
+    const field = word && this.src[this.i + word[0].length] !== ':' ? findField(unescape(word[0])) : undefined;
     if (field) {
-      items.push({ kind: 'field', fieldKey: field.fieldKey, value: field.value });
-      i = field.next;
-      continue;
+      this.i += word![0].length;
+      return { type: 'any', field: field.name };
     }
-    if (input[i] === '"') {
-      const end = input.indexOf('"', i + 1);
-      items.push({ kind: 'phrase', text: end === -1 ? input.slice(i + 1) : input.slice(i + 1, end) });
-      i = end === -1 ? input.length : end + 1;
-      continue;
-    }
-    const raw = /^[^\s()]+/.exec(input.slice(i));
-    if (!raw) {
-      i += 1;
-      continue;
-    }
-    i += raw[0].length;
-    const fuzzy = /^(.+?)~(\d*)$/.exec(raw[0]);
-    items.push(fuzzy ? { kind: 'word', text: fuzzy[1], fuzzy: fuzzy[2] || 'AUTO' } : { kind: 'word', text: raw[0], fuzzy: null });
+    const node = this.not();
+    if (!node || (node.type !== 'any' && node.type !== 'field' && node.type !== 'entity')) throw new Error('Put a field after NOT IN, as in batavia NOT IN place.');
+    return node;
   }
-  return items;
+
+  private not(): Node | null {
+    if (!this.take('NOT')) return this.primary();
+    const clause = this.not();
+    return clause ? { type: 'not', clause } : null;
+  }
+
+  private primary(): Node | null {
+    this.skip();
+    const node = this.primitive();
+    // A boost (^2) only changes the order by relevance: it is left out.
+    const boost = /^\^\d+(\.\d+)?/.exec(this.rest());
+    if (boost) {
+      this.i += boost[0].length;
+      this.notes.push(`${boost[0]} (a boost) is ignored.`);
+    }
+    return node;
+  }
+
+  // `~` with an optional number, right after a term.
+  private tilde(): number | undefined | null {
+    const match = /^~(\d*)/.exec(this.rest());
+    if (!match) return null;
+    this.i += match[0].length;
+    return match[1] ? Number(match[1]) : undefined;
+  }
+
+  private group(): Node | null {
+    this.i += 1;
+    const inner = this.sequence();
+    if (this.src[this.i] !== ')') throw new Error('A bracket is not closed.');
+    this.i += 1;
+    const distance = this.tilde();
+    if (distance === null) return inner;
+    if (distance === undefined) throw new Error('Give ( … )~N a number of words, as in (paard zadel)~5.');
+    return { type: 'proximity', distance, clauses: inner?.type === 'and' ? inner.clauses : inner ? [inner] : [] };
+  }
+
+  private phrase(): Node {
+    const match = /^"((?:[^"\\]|\\.)*)"/s.exec(this.rest());
+    if (!match) throw new Error('A quote is not closed.');
+    this.i += match[0].length;
+    const slop = this.tilde();
+    return { type: 'phrase', value: unescape(match[1]), ...(typeof slop === 'number' ? { slop } : {}) };
+  }
+
+  private regex(): Node | null {
+    const match = /^\/((?:[^/\\]|\\.)*)\//s.exec(this.rest());
+    if (!match) return null;
+    this.i += match[0].length;
+    return { type: 'regex', value: match[1] };
+  }
+
+  private pill(field?: FieldDefinition): Node | null {
+    const match = PILL_RE.exec(this.rest());
+    if (!match) return null;
+    this.i += match[0].length;
+    let type: string;
+    let id: string;
+    let label: string;
+    try {
+      [type, id, label] = [match[1], match[2], match[3]].map(decodeURIComponent);
+    } catch {
+      throw new Error(`${match[0]} is not a picked record: write it as @{field|id|label}.`);
+    }
+    const of = field ?? findField(type);
+    if (!of) {
+      this.notes.push(`“${type}” is not a field; “${label}” is searched as text.`);
+      return { type: 'phrase', value: label };
+    }
+    return { type: 'entity', field: of.name, id: id.slice(id.lastIndexOf('/') + 1) || id, label };
+  }
+
+  // A word: plain, with a wildcard, or with a `~` for letters that may differ.
+  private word(): Text | null {
+    const match = WORD_RE.exec(this.rest());
+    if (!match) return null;
+    this.i += match[0].length;
+    const distance = this.tilde();
+    if (distance !== null) return { type: 'fuzzy', value: unescape(match[0]), ...(distance !== undefined ? { distance } : {}) };
+    return hasPattern(match[0]) ? { type: 'wildcard', value: match[0] } : { type: 'term', value: unescape(match[0]) };
+  }
+
+  private primitive(): Node | null {
+    const ch = this.src[this.i];
+    if (ch === '(') return this.group();
+    if (ch === '"') return this.phrase();
+    if (ch === '/') return this.regex();
+    if (ch === '@') return this.pill();
+    const name = WORD_RE.exec(this.rest());
+    if (name && this.src[this.i + name[0].length] === ':') return this.field(name[0]);
+    return this.word();
+  }
+
+  private field(rawName: string): Node | null {
+    const field = findField(unescape(rawName));
+    this.i += rawName.length + 1;
+    if (!field) {
+      // No field: the word as it is written, with what follows the colon (Comp:s is Compagnies).
+      const value = WORD_RE.exec(this.rest());
+      if (value) this.i += value[0].length;
+      const former = FORMER_FIELDS[unescape(rawName).toLowerCase()];
+      this.notes.push(`“${unescape(rawName)}:” is not a field; searched as text.${former ? ` ${former}` : ''}`);
+      return { type: 'term', value: `${unescape(rawName)}${value ? `:${unescape(value[0])}` : ''}` };
+    }
+    while (/[ \t]/.test(this.src[this.i] ?? '')) this.i += 1;
+    const ch = this.src[this.i];
+    const value = ch === '(' ? this.group() : ch === '"' ? this.phrase() : ch === '/' ? this.regex() : ch === '@' ? this.pill(field) : this.word();
+    if (!value) throw new Error(`Give “${field.name}:” a value, as in ${field.name}:${field.search.by === 'years' ? '1680-1690' : 'value'}.`);
+    if (field.search.by === 'years') return toYears(value);
+    if (value.type === 'wildcard' && value.value === '*') return { type: 'any', field: field.name };
+    return value.type === 'entity' ? value : { type: 'field', field: field.name, clause: value };
+  }
 }
 
-export function tokenize(input: string): Token[] {
-  const tokens: Token[] = [];
-  let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    if (/\s/.test(ch)) i += 1;
-    else if (ch === '(') {
-      const close = findMatchingParen(input, i);
-      const slop = close === -1 ? null : /^~(\d+)/.exec(input.slice(close + 1));
-      if (slop) {
-        tokens.push({ type: 'PROX', slop: Number(slop[1]), items: tokenizeProximityItems(input.slice(i + 1, close)) });
-        i = close + 1 + slop[0].length;
-      } else {
-        tokens.push({ type: 'LPAREN' });
-        i += 1;
+function toYears(value: Node): Node {
+  const match = value.type === 'term' ? /^(\d{1,4})(?:-(\d{1,4}))?$/.exec(value.value) : null;
+  if (!match) throw new Error('year: takes a year or a period, as in year:1680 or year:1680-1690.');
+  const [from, to] = [Number(match[1]), Number(match[2] ?? match[1])];
+  if (from > to) throw new Error(`Put the earlier year first, as in year:${to}-${from}.`);
+  return { type: 'year', from, to };
+}
+
+/** Reads a query. Throws, with what to write instead, for a query that can't be searched. */
+export function parse(input: string): Parsed {
+  const parser = new Parser(input ?? '');
+  const tree = parser.query();
+  if (tree) check(tree);
+  return { tree, notes: [...new Set(parser.notes)] };
+}
+
+// --- What can't be searched ---------------------------------------------------------------
+
+const TEXT_TYPES = new Set(['term', 'phrase', 'wildcard', 'fuzzy', 'regex']);
+const isText = (node: Node): node is Text => TEXT_TYPES.has(node.type);
+
+interface Inside {
+  /** Inside ( … )~N or next to NOT IN: only what has a position in the text. */
+  positions?: boolean;
+  /** Inside the value of a field that is a text without annotations: translation, title. */
+  textOf?: string;
+}
+
+const onlyWords = (name: string, textOf: string) =>
+  `“${name}:” can’t be used inside ${textOf}:( … )${textOf === 'translation' ? ', because the translation isn’t annotated' : ''}. Put it outside the brackets.`;
+
+function check(node: Node, inside: Inside = {}): void {
+  switch (node.type) {
+    case 'and':
+    case 'or':
+      node.clauses.forEach((clause) => check(clause, inside));
+      return;
+    case 'not':
+      if (inside.positions) throw new Error('NOT can’t be used inside ( … )~N or next to NOT IN. Put it outside: (a b)~5 NOT c.');
+      check(node.clause, inside);
+      return;
+    case 'proximity':
+      if (node.clauses.length < 2) throw new Error('Put at least two terms in ( … )~N to search for them near each other.');
+      if (node.distance > 1000) throw new Error('Words can be 1000 words apart at most.');
+      node.clauses.forEach((clause) => check(clause, { ...inside, positions: true }));
+      return;
+    case 'not-in':
+      if (inside.textOf) throw new Error(onlyWords('NOT IN', inside.textOf).replace('“NOT IN:”', 'NOT IN'));
+      check(node.clause, { ...inside, positions: true });
+      check(node.container, { ...inside, positions: true });
+      return;
+    case 'fuzzy':
+      if ((node.distance ?? 0) > 2) throw new Error('A word can differ 2 letters at most: write ~1 or ~2.');
+      return;
+    case 'wildcard':
+      if (!/[^*?\\]/.test(node.value)) throw new Error('Add letters to the wildcard, as in slav*.');
+      return;
+    case 'year':
+      if (inside.positions) throw new Error('“year:” is not marked in the text, so it can’t be inside ( … )~N or next to NOT IN.');
+      if (inside.textOf) throw new Error(onlyWords('year', inside.textOf));
+      return;
+    case 'field':
+    case 'any':
+    case 'entity': {
+      const { name, search } = fieldOf(node.field);
+      if (inside.textOf) throw new Error(onlyWords(name, inside.textOf));
+      if (inside.positions && !isPositional(search)) throw new Error(`“${name}:” is not marked in the text, so it can’t be inside ( … )~N or next to NOT IN.`);
+      if (node.type === 'any') {
+        if (isPositional(search) && !anyTokens(search).length) throw new Error(`“${name}:*” can’t be searched. Give “${name}:” a value.`);
+        return;
       }
-    } else if (ch === ')') {
-      tokens.push({ type: 'RPAREN' });
-      i += 1;
-    } else if (ch === '"') {
-      const end = input.indexOf('"', i + 1);
-      tokens.push({ type: 'WORD', text: end === -1 ? `${input.slice(i)}"` : input.slice(i, end + 1) });
-      i = end === -1 ? input.length : end + 1;
-    } else {
-      const translation = readTranslation(input, i);
-      const field = translation ? null : readFieldValue(input, i);
-      const keyword = field || translation ? null : /^(AND|OR|NOT)(?![A-Za-z0-9_])/.exec(input.slice(i));
-      if (translation) {
-        tokens.push({ type: 'TRANSLATION', inner: translation.inner });
-        i = translation.next;
-      } else if (field) {
-        tokens.push({ type: 'FIELD', fieldKey: field.fieldKey, value: field.value });
-        i = field.next;
-      } else if (keyword) {
-        tokens.push({ type: keyword[1] as 'AND' | 'OR' | 'NOT' });
-        i += keyword[0].length;
-      } else {
-        const word = /^[^\s()]+/.exec(input.slice(i))?.[0] ?? input[i];
-        tokens.push({ type: 'WORD', text: word });
-        i += word.length;
-      }
-    }
-  }
-  return tokens;
-}
-
-// --- Parser: orExpr := andExpr (OR andExpr)*   andExpr := notExpr (AND? notExpr)* ----------
-
-export function parse(input: string): Node | null {
-  const tokens = tokenize(input || '');
-  let pos = 0;
-  const peek = (): Token | undefined => tokens[pos];
-
-  function primary(): Node | null {
-    const token = peek();
-    if (!token) return null;
-    pos += 1;
-    switch (token.type) {
-      case 'LPAREN': {
-        const inner = or();
-        if (peek()?.type === 'RPAREN') pos += 1;
-        return inner;
-      }
-      case 'PROX':
-        return { t: 'prox', slop: token.slop, items: token.items };
-      case 'FIELD':
-        return token.value ? { t: 'field', chip: { fieldKey: token.fieldKey, value: token.value } } : null;
-      case 'TRANSLATION':
-        return token.inner.trim() ? { t: 'translation', inner: parse(token.inner), source: token.inner.trim() } : null;
-      case 'WORD': {
-        const words = [token.text];
-        let next = peek();
-        while (next?.type === 'WORD') {
-          words.push(next.text);
-          pos += 1;
-          next = peek();
-        }
-        return { t: 'words', words };
-      }
-      default:
-        return null; // stray ")" or operator
-    }
-  }
-
-  function not(): Node | null {
-    if (peek()?.type === 'NOT') {
-      pos += 1;
-      const inner = primary();
-      return inner ? { t: 'not', inner } : null;
-    }
-    return primary();
-  }
-
-  function and(): Node | null {
-    const parts = [not()].filter((p): p is Node => p !== null);
-    while (peek() && peek()?.type !== 'OR' && peek()?.type !== 'RPAREN') {
-      if (peek()?.type === 'AND') pos += 1;
-      const next = not();
-      if (next) parts.push(next);
-    }
-    if (!parts.length) return null;
-    return parts.length === 1 ? parts[0] : { t: 'and', parts };
-  }
-
-  function or(): Node | null {
-    const parts = [and()].filter((p): p is Node => p !== null);
-    while (peek()?.type === 'OR') {
-      pos += 1;
-      const next = and();
-      if (next) parts.push(next);
-    }
-    if (!parts.length) return null;
-    return parts.length === 1 ? parts[0] : { t: 'or', parts };
-  }
-
-  let tree = or();
-  while (pos < tokens.length) {
-    pos += 1;
-    const rest = or();
-    if (rest) tree = tree ? { t: 'and', parts: [tree, rest] } : rest;
-  }
-  return tree;
-}
-
-/**
- * Every field:value in a tree, including inside proximity groups (objects are shared, so resolving
- * mutates the tree). Not inside translation:( … ): the translation has no annotations or metadata.
- */
-export function collectChips(tree: Node | null, out: Chip[] = []): Chip[] {
-  if (!tree) return out;
-  if (tree.t === 'field') out.push(tree.chip);
-  else if (tree.t === 'not') collectChips(tree.inner, out);
-  else if (tree.t === 'and' || tree.t === 'or') tree.parts.forEach((part) => collectChips(part, out));
-  else if (tree.t === 'prox') tree.items.forEach((item) => item.kind === 'field' && out.push(item));
-  return out;
-}
-
-/** The translation:( … ) parts of a tree, outside NOT. */
-export function translationParts(tree: Node | null, out: Array<Extract<Node, { t: 'translation' }>> = []): Array<Extract<Node, { t: 'translation' }>> {
-  if (!tree) return out;
-  if (tree.t === 'translation') out.push(tree);
-  else if (tree.t === 'and' || tree.t === 'or') tree.parts.forEach((part) => translationParts(part, out));
-  return out;
-}
-
-/** Whether the tree searches the translation anywhere (also under NOT). */
-export function searchesTranslation(tree: Node | null): boolean {
-  if (!tree) return false;
-  if (tree.t === 'translation') return true;
-  if (tree.t === 'not') return searchesTranslation(tree.inner);
-  if (tree.t === 'and' || tree.t === 'or') return tree.parts.some(searchesTranslation);
-  return false;
-}
-
-/** The field:value parts inside translation:( … ), which are ignored there. */
-export function fieldsInTranslation(tree: Node | null): string[] {
-  const out: string[] = [];
-  const inside = (node: Node | null): void => {
-    if (!node) return;
-    if (node.t === 'field') out.push(`${node.chip.fieldKey}:${node.chip.value}`);
-    else if (node.t === 'not') inside(node.inner);
-    else if (node.t === 'and' || node.t === 'or') node.parts.forEach(inside);
-    else if (node.t === 'prox') node.items.forEach((item) => item.kind === 'field' && out.push(`${item.fieldKey}:${item.value}`));
-    else if (node.t === 'translation') inside(node.inner);
-  };
-  const walk = (node: Node | null): void => {
-    if (!node) return;
-    if (node.t === 'translation') inside(node.inner);
-    else if (node.t === 'not') walk(node.inner);
-    else if (node.t === 'and' || node.t === 'or') node.parts.forEach(walk);
-  };
-  walk(tree);
-  return out;
-}
-
-// --- Helpers ------------------------------------------------------------------------------
-
-export const hasWildcard = (value: string): boolean => /[*?]/.test(value);
-const containsPattern = (value: string) => (hasWildcard(value) ? value : `*${escapeWildcard(value)}*`);
-
-// Keeps wildcards, fuzziness and quotes, but stops ":" being read as Lucene field syntax:
-// "Comp:s" (Compagnies) is a very common abbreviation in the corpus.
-function escapeLucene(word: string): string {
-  if (word.startsWith('"')) return word;
-  return word.replace(/([+\-!(){}[\]^:/\\&|<>=])/g, '\\$1');
-}
-
-const queryString = (words: string[], field: string) => ({
-  query_string: { query: words.map(escapeLucene).join(' '), default_field: field, default_operator: 'AND' },
-});
-
-const analyzedWords = (value: string) => value.toLowerCase().split(/[^\p{L}\p{N}*?']+/u).filter(Boolean);
-
-function wordSpan(word: string, fuzzy: string | null = null, field = TEXT): Record<string, unknown> {
-  const value = word.toLowerCase();
-  if (fuzzy) return { span_multi: { match: { fuzzy: { [field]: { value, fuzziness: fuzzy } } } } };
-  if (hasWildcard(value)) return { span_multi: { match: { wildcard: { [field]: { value } } } } };
-  return { span_term: { [field]: value } };
-}
-
-function phraseSpan(text: string, field = TEXT): Record<string, unknown> | null {
-  const words = analyzedWords(text);
-  if (!words.length) return null;
-  if (words.length === 1) return wordSpan(words[0], null, field);
-  return { span_near: { clauses: words.map((w) => wordSpan(w, null, field)), slop: 0, in_order: true } };
-}
-
-const anySpan = (spans: Record<string, unknown>[]) => (spans.length === 1 ? spans[0] : { span_or: { clauses: spans } });
-
-/** An annotation token as a span (tokens keep their case: placeId:GLOB2_937, eventClass:Arriving). */
-const tokenSpan = (token: string): Record<string, unknown> =>
-  hasWildcard(token) ? { span_multi: { match: { wildcard: { [TEXT]: { value: token } } } } } : { span_term: { [TEXT]: token } };
-
-/**
- * Text as written, where at least one of its words is tagged with this annotation type. The index
- * tags every word by itself (`[Jan](ner:Person) [Pietersz](ner:Person)`), so a phrase is tagged when
- * it contains a tagged word, as in the portal.
- */
-function taggedSpan(type: string, text: string) {
-  const big = phraseSpan(text);
-  return big ? { span_containing: { big, little: tokenSpan(annotationToken(type)) } } : null;
-}
-
-/** One token, several (any of them), or a token pattern. */
-function tokenClause(tokens: string[]): Record<string, unknown> {
-  if (tokens.length === 1) return hasWildcard(tokens[0]) ? { wildcard: { [TEXT]: { value: tokens[0] } } } : { term: { [TEXT]: tokens[0] } };
-  return { terms: { [TEXT]: tokens } };
-}
-
-const should = (clauses: Record<string, unknown>[]) => (clauses.length === 1 ? clauses[0] : { bool: { should: clauses, minimum_should_match: 1 } });
-
-/** The tokens of an annotation: a type by name or label, an event category (all its types), or a token as written. */
-export function annotationTokens(value: string): string[] | null {
-  const trimmed = value.trim();
-  if (isRawToken(trimmed)) return [trimmed];
-  const found = annotationTypesOf(trimmed);
-  return found ? found.types.map(annotationToken) : null;
-}
-
-export function yearRange(value: string): [number, number] | null {
-  const range = /^(\d{3,4})\s*-\s*(\d{3,4})$/.exec(value.trim());
-  if (range) return [Number(range[1]), Number(range[2])];
-  const single = /^(\d{3,4})$/.exec(value.trim());
-  return single ? [Number(single[1]), Number(single[1])] : null;
-}
-
-export function dateOverlap(from?: number, to?: number): Record<string, unknown> | null {
-  if (from === undefined && to === undefined) return null;
-  const filter: Record<string, unknown>[] = [];
-  if (to !== undefined) filter.push({ range: { [DATE_BEGIN]: { lte: `${to}-12-31` } } });
-  if (from !== undefined) filter.push({ range: { [DATE_END]: { gte: `${from}-01-01` } } });
-  return { bool: { filter } };
-}
-
-function nameVariants(chip: Chip): string[] {
-  const list = chip.variants?.length ? chip.variants : [chip.value];
-  return [...new Set(list.map((v) => v.trim()).filter(Boolean))];
-}
-
-/** The annotation type that a named record of each kind is tagged with in the text. */
-const NAME_TYPE: Partial<Record<FieldKey, string>> = { person: 'Person', ship: 'HumanMadeObject', organisation: 'Group' };
-
-/** Named people, ships, organisations and polities have no id in the text: match any recorded spelling. */
-function namesClause(chip: Chip) {
-  const variants = nameVariants(chip);
-  if (variants.length === 1 && hasWildcard(variants[0])) {
-    const type = NAME_TYPE[chip.fieldKey];
-    const span = type ? taggedSpan(type, variants[0]) : phraseSpan(variants[0]);
-    return span ?? { match_none: {} };
-  }
-  return should(variants.map((variant) => ({ match_phrase: { [TEXT]: variant } })));
-}
-
-/** The concept and the concepts below it, as the text has them on person words (personId:<id>). */
-function conceptIds(chip: Chip): string[] {
-  return chip.ids?.length ? chip.ids : chip.id ? [chip.id] : [];
-}
-
-const personTokens = (ids: string[]) => ids.map((id) => `personId:${id}`);
-
-type Mode = 'filter' | 'highlight';
-
-/** The clause for one field:value. Returns null when the field doesn't constrain the text (highlight mode). */
-export function fieldClause(chip: Chip, mode: Mode = 'filter'): Record<string, unknown> | null {
-  const highlight = mode === 'highlight';
-  switch (chip.fieldKey) {
-    case 'place':
-      return chip.id ? tokenClause([`placeId:${chip.id}`]) : taggedSpan('Place', chip.value) ?? { match_none: {} };
-    case 'within':
-      return anyPlaceClause(chip.ids ?? []);
-    case 'person':
-    case 'ship':
-    case 'organisation':
-    case 'polity':
-      return namesClause(chip);
-    case 'role':
-      return chip.id ? tokenClause([`personId:${chip.id}`]) : taggedSpan('Person', chip.value) ?? { match_none: {} };
-    case 'profession':
-    case 'concept': {
-      if (!chip.id) return chip.fieldKey === 'profession' ? taggedSpan('Person', chip.value) ?? { match_none: {} } : { match_none: {} };
-      // Person words tagged with the concept or one below it. The document-level paths are asked
-      // too: the index of 9 December has none (professionIdPaths is empty), a later one may.
-      const tagged = tokenClause(personTokens(conceptIds(chip)));
-      if (highlight) return tagged;
-      const paths = chip.fieldKey === 'profession' ? ['professionIdPaths'] : ['professionIdPaths', 'documentTypeIdPaths'];
-      return should([tagged, ...paths.map((path) => ({ match_phrase: { [path]: chip.id } }))]);
-    }
-    case 'annotation': {
-      const tokens = annotationTokens(chip.value);
-      return tokens ? tokenClause(tokens) : { match_none: {} };
-    }
-    case 'documenttype':
-      if (highlight) return null;
-      // A way has every level above the type, so narrower types are included.
-      return chip.id ? { match_phrase: { documentTypeIdPaths: chip.id } } : { match_none: {} };
-    case 'title':
-      return highlight ? null : { match: { title: { query: chip.value, operator: 'and' } } };
-    case 'settlement':
-      // A document sent from more than one settlement has them joined: "Batavia,Surat".
-      return highlight ? null : hasPart('settlement', chip.value, undefined, hasWildcard(chip.value));
-    case 'language':
-      if (highlight) return null;
-      return hasWildcard(chip.value)
-        ? { wildcard: { language: { value: chip.value.toLowerCase() } } }
-        : { term: { language: languageCode(chip.value) } };
-    case 'archive':
-      if (highlight) return null;
-      return chip.id
-        ? { term: { 'eadIdPaths.tree': chip.id } }
-        : { wildcard: { archiveDescription: { value: containsPattern(chip.value), case_insensitive: true } } };
-    case 'inventory':
-      if (highlight) return null;
-      return hasWildcard(chip.value) ? { wildcard: { inventoryNumber: { value: chip.value } } } : { term: { inventoryNumber: chip.value } };
-    case 'year': {
-      if (highlight) return null;
-      const range = yearRange(chip.value);
-      return range ? dateOverlap(range[0], range[1]) : { match_none: {} };
+      if (node.type === 'field') checkValue(name, search.by, node.clause, inside);
+      return;
     }
     default:
-      return null;
   }
 }
 
-function proxItemSpan(item: ProxItem, field = TEXT): Record<string, unknown> | null {
-  if (item.kind === 'word') return wordSpan(item.text, item.fuzzy, field);
-  if (item.kind === 'phrase') return phraseSpan(item.text, field);
-  // The translation has no annotations: a field inside translation:( … ) is left out.
-  if (field !== TEXT) return null;
-  const value = (item.value || '').trim();
-  if (!value) return null;
-  if (item.fieldKey === 'place') return item.id ? tokenSpan(`placeId:${item.id}`) : taggedSpan('Place', value);
-  if (item.fieldKey === 'within') return anyPlaceSpan((item.ids ?? []).slice(0, MAX_SPAN_PLACES)) ?? { span_term: { [TEXT]: 'placeId:__none__' } };
-  if (item.fieldKey === 'role') return item.id ? tokenSpan(`personId:${item.id}`) : taggedSpan('Person', value);
-  if (item.fieldKey === 'profession' || item.fieldKey === 'concept') {
-    const ids = conceptIds(item);
-    return ids.length ? anySpan(personTokens(ids).slice(0, MAX_SPAN_PLACES).map(tokenSpan)) : taggedSpan('Person', value);
-  }
-  if (item.fieldKey === 'annotation') {
-    const tokens = annotationTokens(value);
-    return tokens ? anySpan(tokens.map(tokenSpan)) : null;
-  }
-  if (item.variants?.length) return anySpan(item.variants.map((variant) => phraseSpan(variant)).filter((s): s is Record<string, unknown> => s !== null));
-  return phraseSpan(value);
+// The value of a field: words for a name or a text, a word or phrase for anything else.
+function checkValue(name: string, by: FieldDefinition['search']['by'], value: Node, inside: Inside): void {
+  if (by === 'translation' || by === 'text') return check(value, { textOf: name });
+  const each = (clause: Node): void => {
+    if (clause.type === 'and' || clause.type === 'or') return clause.clauses.forEach(each);
+    if (clause.type === 'proximity' && by === 'mention') return clause.clauses.forEach(each);
+    if (clause.type === 'not') {
+      if (by === 'mention' || inside.positions) throw new Error(`NOT can’t be used inside “${name}:( … )” here. Put it outside the brackets, as in ${name}:a NOT ${name}:b.`);
+      return each(clause.clause);
+    }
+    if (clause.type === 'entity') return;
+    if (!isText(clause)) throw new Error(`Between the brackets of “${name}:( … )” only words can stand, not a field, a year or NOT IN.`);
+    check(clause);
+    if (by !== 'mention' && (clause.type === 'fuzzy' || clause.type === 'regex')) throw new Error(`“${name}:” takes a word, a phrase or a word with a wildcard, not a ~ or a regular expression.`);
+    if (by === 'event' && !(clause.type !== 'wildcard' && findEventToken(clause.value))) {
+      throw new Error(`“${clause.value}” is not an event class or an event category. See globalise_about (topic query_syntax) for the classes, e.g. event:Arriving or event:"Conflict & violence".`);
+    }
+  };
+  each(value);
 }
 
-/**
- * Compiles a tree for one text field: the transcription (annotatedText), or the translation for
- * what is inside translation:( … ). In highlight mode only what says where in that text to look.
- */
-export function compile(node: Node | null, mode: Mode = 'filter', field = TEXT): Record<string, unknown> | null {
-  if (!node) return null;
-  switch (node.t) {
-    case 'words':
-      if (node.words.length === 1 && node.words[0] === '*') {
-        if (mode === 'highlight') return null;
-        // Every document has the field, but 1,090 have an empty translation: any word, as the portal.
-        return field === TEXT ? { match_all: {} } : { wildcard: { [field]: { value: '*' } } };
-      }
-      return queryString(node.words, field);
-    case 'field':
-      return field === TEXT ? fieldClause(node.chip, mode) : null;
-    case 'prox': {
-      const spans = node.items.map((item) => proxItemSpan(item, field)).filter((s): s is Record<string, unknown> => s !== null);
-      if (spans.length < 2) return spans[0] ?? null;
-      return { span_near: { clauses: spans, slop: node.slop, in_order: false } };
+// --- Walking and rewriting ----------------------------------------------------------------
+
+/** A value in the tree: a word of the text, or the value of a field. */
+export interface Leaf {
+  /** The field it is the value of; null for words of the text. */
+  field: string | null;
+  node: Text | Extract<Node, { type: 'entity' | 'any' | 'year' }>;
+  /** Under NOT, or what a NOT IN leaves out. */
+  negated: boolean;
+  inTranslation: boolean;
+}
+
+/** Every value of a tree, in the order of the query. */
+export function leaves(tree: Node | null): Leaf[] {
+  const out: Leaf[] = [];
+  const walk = (node: Node, field: string | null, negated: boolean, inTranslation: boolean): void => {
+    switch (node.type) {
+      case 'and':
+      case 'or':
+      case 'proximity':
+        node.clauses.forEach((clause) => walk(clause, field, negated, inTranslation));
+        break;
+      case 'not':
+        walk(node.clause, field, true, inTranslation);
+        break;
+      case 'not-in':
+        walk(node.clause, field, negated, inTranslation);
+        walk(node.container, field, true, inTranslation);
+        break;
+      case 'field':
+        walk(node.clause, node.field, negated, inTranslation || fieldOf(node.field).search.by === 'translation');
+        break;
+      case 'entity':
+      case 'any':
+        out.push({ field: node.field, node, negated, inTranslation });
+        break;
+      case 'year':
+        out.push({ field: 'year', node, negated, inTranslation });
+        break;
+      default:
+        out.push({ field, node: node as Text, negated, inTranslation });
     }
-    case 'translation':
-      // The marks of the translation are asked for separately (buildTranslationHighlightQuery).
-      return mode === 'highlight' && field === TEXT ? null : compile(node.inner, mode, TRANSLATION_FIELD);
-    case 'not': {
-      if (mode === 'highlight') return null;
-      const inner = compile(node.inner, mode, field);
-      return inner ? { bool: { must_not: [inner] } } : null;
-    }
+  };
+  if (tree) walk(tree, null, false, false);
+  return out;
+}
+
+/** The tree with each node replaced by what `change` gives for it (after its parts); null takes a node out. */
+export function rewrite(node: Node, change: (node: Node, field: string | null) => Node | null, field: string | null = null): Node | null {
+  const part = (clause: Node, of = field) => rewrite(clause, change, of);
+  const parts = (clauses: Node[]) => clauses.map((clause) => part(clause)).filter((clause): clause is Node => clause !== null);
+  let next: Node | null = node;
+  switch (node.type) {
     case 'and':
     case 'or': {
-      const clean = node.parts.map((part) => compile(part, mode, field)).filter((c): c is Record<string, unknown> => c !== null);
-      if (!clean.length) return null;
-      if (clean.length === 1) return clean[0];
-      if (mode === 'highlight' || node.t === 'or') return { bool: { should: clean, minimum_should_match: 1 } };
-      return { bool: { must: clean } };
+      // An OR that becomes a part of an OR is its parts.
+      const clauses = parts(node.clauses).flatMap((clause) => (clause.type === node.type ? clause.clauses : [clause]));
+      next = clauses.length > 1 ? { ...node, clauses } : (clauses[0] ?? null);
+      break;
     }
+    case 'proximity': {
+      const clauses = parts(node.clauses);
+      next = clauses.length > 1 ? { ...node, clauses } : (clauses[0] ?? null);
+      break;
+    }
+    case 'not': {
+      const clause = part(node.clause);
+      next = clause && { ...node, clause };
+      break;
+    }
+    case 'not-in': {
+      const clause = part(node.clause);
+      const container = part(node.container);
+      next = clause && container ? { ...node, clause, container } : clause;
+      break;
+    }
+    case 'field': {
+      const clause = part(node.clause, node.field);
+      next = clause && (clause.type === 'entity' ? clause : { ...node, clause });
+      break;
+    }
+    default:
+  }
+  return next && change(next, field);
+}
+
+/** Whether the tree asks for something that is marked in the transcription: words, mentions, events (outside NOT). */
+export function marksText(tree: Node | null): boolean {
+  return leaves(tree).some(({ field, node, negated, inTranslation }) => {
+    if (negated || inTranslation) return false;
+    if (field === null) return true;
+    const { search } = fieldOf(field);
+    return isPositional(search) || (search.by === 'concept' && !!search.classes);
+  });
+}
+
+/** Whether the tree searches the English translation anywhere. */
+export const searchesTranslation = (tree: Node | null): boolean => leaves(tree).some((leaf) => leaf.inTranslation);
+
+// --- Writing a tree as a query ------------------------------------------------------------
+
+export interface Pill {
+  /** The field of the query language: person, place, profession, concept, … */
+  field: string;
+  /** The key of the record in its index: place:GLOB2_937, thesaurus:<uuid>, person:Person_1, … */
+  id: string;
+  label: string;
+}
+
+/** A piece of a written query: text, or a picked record. */
+export type Part = { text: string } | { pill: Pill };
+
+/** A pill as the portal writes it: @{field|id|label}, each part percent-encoded. */
+export const encodePill = ({ field, id, label }: Pill): string => `@{${[field, id, label].map(encodeURIComponent).join('|')}}`;
+
+const escapeWord = (word: string) => word.replace(/[\s()[\]{}"/~^:\\@,]/g, '\\$&');
+
+// How tight a node binds: a node inside one that binds tighter gets brackets.
+const LEVEL = { and: 0, or: 1, AND: 2, 'not-in': 3, not: 4 } as const;
+
+function write(node: Node, level: number, out: Part[]): void {
+  const text = (value: string) => out.push({ text: value });
+  const bracketed = (own: number, body: () => void) => {
+    if (level > own) text('(');
+    body();
+    if (level > own) text(')');
+  };
+  const list = (clauses: Node[], separator: string, inner: number) =>
+    clauses.forEach((clause, at) => {
+      if (at) text(separator);
+      write(clause, inner, out);
+    });
+  switch (node.type) {
+    case 'term':
+      return void text(escapeWord(node.value));
+    case 'phrase':
+      return void text(`"${node.value.replace(/["\\]/g, '\\$&')}"${node.slop !== undefined ? `~${node.slop}` : ''}`);
+    case 'wildcard':
+      return void text(node.value);
+    case 'fuzzy':
+      return void text(`${escapeWord(node.value)}~${node.distance ?? ''}`);
+    case 'regex':
+      return void text(`/${node.value}/`);
+    case 'and':
+      // Inside an OR the AND is written out: a space binds looser than OR.
+      return level === LEVEL.AND ? list(node.clauses, ' AND ', LEVEL['not-in']) : bracketed(LEVEL.and, () => list(node.clauses, ' ', LEVEL.or));
+    case 'or':
+      return bracketed(LEVEL.or, () => list(node.clauses, ' OR ', LEVEL.AND));
+    case 'not':
+      return bracketed(LEVEL.not, () => {
+        text('NOT ');
+        write(node.clause, LEVEL.not + 1, out);
+      });
+    case 'not-in':
+      return bracketed(LEVEL['not-in'], () => {
+        write(node.clause, LEVEL.not, out);
+        text(' NOT IN ');
+        write(node.container, LEVEL.not + 1, out);
+      });
+    case 'proximity':
+      text('(');
+      list(node.clauses, ' ', LEVEL.or);
+      return void text(`)~${node.distance}`);
+    case 'field': {
+      text(`${node.field}:`);
+      const simple = TEXT_TYPES.has(node.clause.type);
+      if (!simple) text('(');
+      write(node.clause, LEVEL.and, out);
+      if (!simple) text(')');
+      return;
+    }
+    case 'any':
+      return void text(`${node.field}:*`);
+    case 'year':
+      return void text(`year:${node.from === node.to ? node.from : `${node.from}-${node.to}`}`);
+    case 'entity':
+      return void out.push({ pill: { field: node.field, id: node.id, label: node.label } });
   }
 }
 
-/** The full documents query: the parsed expression plus separate structured filters. */
-export function buildDocumentQuery(tree: Node | null, chips: Chip[], extraFilters: Record<string, unknown>[] = []): Record<string, unknown> {
-  const must: Record<string, unknown>[] = [];
-  const filter: Record<string, unknown>[] = [...extraFilters];
-  const expression = compile(tree);
-  if (expression) must.push(expression);
-  for (const chip of chips) {
-    const clause = fieldClause(chip);
-    if (clause) (SCORED.has(chip.fieldKey) ? must : filter).push(clause);
-  }
-  if (!must.length && !filter.length) return { match_all: {} };
-  return { bool: { ...(must.length ? { must } : {}), ...(filter.length ? { filter } : {}) } };
+/** The tree as a query in pieces: text and pills. Read again, it is the same tree. */
+export function toParts(tree: Node | null): Part[] {
+  const out: Part[] = [];
+  if (tree) write(tree, LEVEL.and, out);
+  // Text pieces next to each other become one.
+  return out.reduce<Part[]>((merged, part) => {
+    const last = merged.at(-1);
+    if ('text' in part && last && 'text' in last) last.text += part.text;
+    else merged.push('text' in part ? { text: part.text } : part);
+    return merged;
+  }, []);
 }
 
-/** What to mark in the text: many filters (dates, profession paths) say nothing about where in the text to look. */
-export function buildHighlightQuery(tree: Node | null, chips: Chip[]): Record<string, unknown> | null {
-  const clauses: Record<string, unknown>[] = [];
-  const expression = compile(tree, 'highlight');
-  if (expression) clauses.push(expression);
-  for (const chip of chips) {
-    const clause = fieldClause(chip, 'highlight');
-    if (clause) clauses.push(clause);
-  }
-  if (!clauses.length) return null;
-  return clauses.length === 1 ? clauses[0] : { bool: { should: clauses, minimum_should_match: 1 } };
-}
-
-/** What to mark in the translation: the parts inside translation:( … ), outside NOT. */
-export function buildTranslationHighlightQuery(tree: Node | null): Record<string, unknown> | null {
-  const clauses = translationParts(tree)
-    .map((part) => compile(part.inner, 'highlight', TRANSLATION_FIELD))
-    .filter((c): c is Record<string, unknown> => c !== null);
-  if (!clauses.length) return null;
-  return clauses.length === 1 ? clauses[0] : { bool: { should: clauses, minimum_should_match: 1 } };
-}
+/** The tree as a query, as the search bar of the portal holds it. */
+export const toQuery = (tree: Node | null): string => toParts(tree).map((part) => ('pill' in part ? encodePill(part.pill) : part.text)).join('');

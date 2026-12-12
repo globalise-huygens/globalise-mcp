@@ -1,24 +1,18 @@
 // The documents index stores each transcription as Elasticsearch "annotated text": every tagged
 // WORD is written as [surface](key%3Avalue&key%3Avalue), for example
-//   [Amsterdam](ner%3APlace&placeId%3AGLOB2_937)
-//   [Coopman](ner%3APerson&personId%3A45598da5-...)   <- personId is a ROLE concept, not a person
-//   [vergadert](event%3ASocialRelationStatus)
-// Since the index of 9 December 2026 a name of several words is several spans, one per word, each
-// with the same tokens; runs of such words are merged back into one mention here (mergeRuns). The
-// earlier index wrote `type%3APlace` at the first word of a span; that is read too. Keys that are
-// not known here (a later index adds classes and links) are kept in `tokens`.
-// The annotated highlighter adds `_hit_term=...` to the spans that matched the query.
+//   [Amsterdam](ner%3APlace&nerClass%3Aloc_name&place%3AGLOB2_937)
+//   [Coopman](ner%3APerson&thesaurus%3A45598da5-...&nerClass%3Aprf)
+//   [Specx](ner%3APerson&nerClass%3Aper_name&person%3APerson_26312)
+//   [gearriveert](events%3AArriving&eventClass%3Athesaurus%3A1259f09e-...)
+// A name of several words is several spans, one per word, each with the same tokens; runs of such
+// words are merged back into one mention here (mergeRuns). What the tokens say is in
+// documentFields.ts. The annotated highlighter adds `_hit_term=...` to the spans that matched.
 
-import { TYPE_KEYS } from './documentFields.ts';
+import { RECORD_LINKS, type RecordLink } from './documentFields.ts';
 
 export interface Span {
   surface: string;
-  /** Annotation types: things (ner:Place) and events (event:Payment). */
-  types: string[];
-  placeId?: string;
-  /** Thesaurus concept for the role/profession of a person mention (not a person record). */
-  roleId?: string;
-  /** Every other token of the span, by key (e.g. a class or a link of a later index). */
+  /** The tokens of the word, by their key: ner, nerClass, events, eventClass, thesaurus, place, person, ship, group, polity. */
   tokens: Record<string, string[]>;
   hit: boolean;
   /** The query term that the highlighter says matched here. */
@@ -26,6 +20,12 @@ export interface Span {
 }
 
 export type Segment = string | Span;
+
+/** The values of one kind of token on a span: its classes (nerClass), its event classes (events), … */
+export const tokensOf = (span: Span, key: string): string[] => span.tokens[key] ?? [];
+
+/** The record that a span is linked to, by the kind of the record. */
+export const linkOf = (span: Span, link: RecordLink): string | undefined => span.tokens[link]?.[0];
 
 // An annotation target starts with a key and an encoded colon, or with the hit marker, which tells
 // it apart from literal square brackets in the transcription such as "[getekend klavertje]".
@@ -50,11 +50,11 @@ export function parseWords(text: string): Segment[] {
 }
 
 function parseSpan(surface: string, target: string): Span {
-  const span: Span = { surface, types: [], tokens: {}, hit: false };
+  const span: Span = { surface, tokens: {}, hit: false };
   for (const part of target.split('&')) {
     if (part.startsWith('_hit_term=')) {
       span.hit = true;
-      span.hitTerm = decodeTerm(part.slice('_hit_term='.length));
+      span.hitTerm ??= decodeTerm(part.slice('_hit_term='.length));
       continue;
     }
     const decoded = safeDecode(part);
@@ -62,16 +62,12 @@ function parseSpan(surface: string, target: string): Span {
     if (colon < 0) continue;
     const key = decoded.slice(0, colon);
     const value = decoded.slice(colon + 1);
-    if (TYPE_KEYS.has(key)) {
-      if (!span.types.includes(value)) span.types.push(value);
-    } else if (key === 'placeId') span.placeId = value;
-    else if (key === 'personId') span.roleId = value;
-    else if (!(span.tokens[key] ??= []).includes(value)) span.tokens[key].push(value);
+    if (!(span.tokens[key] ??= []).includes(value)) span.tokens[key].push(value);
   }
   return span;
 }
 
-/** A hit term as the highlighter writes it: "placeId%3AGLOB2_937", "annotatedText%3Acaneel*", "goede+hoop". */
+/** A hit term as the highlighter writes it: "place%3AGLOB2_937", "annotatedText%3Acaneel*", "goede+hoop". */
 export function decodeTerm(raw: string): string {
   try {
     return decodeURIComponent(raw.replace(/\+/g, ' ')).replace(/^annotatedText:/, '');
@@ -80,18 +76,18 @@ export function decodeTerm(raw: string): string {
   }
 }
 
-/** What makes two neighbouring spans one mention: the same tags, and the same hit. */
+/** What makes two neighbouring spans one mention: the same tags, and both a hit or neither. */
 function signature(span: Span): string {
-  return JSON.stringify([span.types, span.placeId ?? '', span.roleId ?? '', span.tokens, span.hit ? (span.hitTerm ?? '') : null]);
+  return JSON.stringify([Object.entries(span.tokens).sort(([a], [b]) => a.localeCompare(b)), span.hit]);
 }
 
-// Between two words of one name: spaces, at most one line break.
-const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
+/** Between two words of one name: spaces, at most one line break. */
+export const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
 
 /**
  * Merges neighbouring spans with the same tags (and the same hit), separated only by white space,
- * into one: `[Kaap](ner:Place&placeId:X) [de](…) [Goede](…) [Hoop](…)` is one mention of X. Two
- * different names of the same kind written right after each other become one as well.
+ * into one: `[Kaap](…place:X) [de](…) [Goede](…) [Hoop](…)` is one mention of X. Two different
+ * names of the same kind written right after each other become one as well.
  */
 export function mergeRuns(segments: Segment[]): Segment[] {
   const out: Segment[] = [];
@@ -123,12 +119,19 @@ function safeDecode(value: string): string {
 
 export const plainText = (segments: Segment[]): string => segments.map((s) => (typeof s === 'string' ? s : s.surface)).join('');
 
-/** Tag rendering for an LLM: concise, keeps ids that can be followed with get_record. */
+/**
+ * Tag rendering for an LLM: `[Specx]{per_name person:Person_26312}`, `[Coopman]{prf concept:<id>}`,
+ * `[gearriveert]{Arriving}`: the class of a thing (its type when it has none), the class of an
+ * event, and the ids of what the word is linked to, which get_record takes.
+ */
 function inlineTag(span: Span): string {
-  const parts = span.types.length ? [span.types.join('+')] : [];
-  if (span.placeId) parts.push(`place:${span.placeId}`);
-  if (span.roleId) parts.push(`role:${span.roleId}`);
-  for (const [key, values] of Object.entries(span.tokens)) parts.push(`${key}:${values.join('|')}`);
+  const classes = tokensOf(span, 'nerClass');
+  const parts = [
+    ...(classes.length ? classes : tokensOf(span, 'ner')),
+    ...tokensOf(span, 'events'),
+    ...RECORD_LINKS.flatMap((link) => tokensOf(span, link).map((id) => `${link}:${id}`)),
+    ...tokensOf(span, 'thesaurus').map((id) => `concept:${id}`),
+  ];
   return parts.length ? `[${span.surface}]{${parts.join(' ')}}` : span.surface;
 }
 
@@ -194,9 +197,9 @@ export function viewerSnippet(fragment: string): string | null {
 const MAX_HIT_TERMS = 20;
 
 /**
- * The viewer's `q` is in the portal's search syntax, which our query syntax (entity ids, roles,
- * proximity) doesn't translate to. So `q` is the words that were highlighted in the fragments,
- * each quoted and joined by OR; the viewer highlights those words in the document.
+ * The viewer's `q`: the words that were highlighted in the fragments, each quoted and joined by
+ * OR, so that the viewer highlights those words in the document whatever the search was (a
+ * region, for one, is not in the portal's query language).
  */
 export function viewerHitQuery(fragments: string[]): string {
   const terms = new Map<string, string>();
@@ -211,48 +214,59 @@ export function viewerHitQuery(fragments: string[]): string {
   return [...terms.values()].map((term) => `"${term.replace(/["\\]/g, '\\$&')}"`).join(' OR ');
 }
 
-export interface EntitySummary {
-  places: Array<{ placeId: string; surfaces: string[]; count: number }>;
-  roles: Array<{ conceptId: string; surfaces: string[]; count: number }>;
-  /** Person-name mentions tagged as Person without a role concept (named people). */
-  personNames: Array<{ surface: string; count: number }>;
-  annotationTypes: Record<string, number>;
-  /** Other tokens (key:value) and how often they occur, for the keys a later index adds. */
-  otherTokens: Record<string, number>;
+export interface Counted {
+  id: string;
+  /** Spellings as written, first seen first. */
+  surfaces: string[];
+  count: number;
 }
 
-/** Aggregates the tagged mentions of a document (runs of tagged words): which places, roles and event types occur, and how often. */
+export interface EntitySummary {
+  /** The records that mentions are linked to, per kind: place, person, ship, group (organisation), polity. */
+  linked: Record<RecordLink, Counted[]>;
+  /** The concepts that mentions are linked to. */
+  concepts: Counted[];
+  /** Names of persons that are linked to no record. */
+  unlinkedPersonNames: Array<{ surface: string; count: number }>;
+  /** Mentions per class of what is tagged (per_name, prf, loc_name, …). */
+  classes: Record<string, number>;
+  /** Mentions per event class (Arriving, Buying, …). */
+  events: Record<string, number>;
+}
+
+/** Aggregates the tagged mentions of a document (runs of tagged words): what is linked, and how often each class occurs. */
 export function summariseEntities(segments: Segment[], limit = 50): EntitySummary {
-  const places = new Map<string, { surfaces: Set<string>; count: number }>();
-  const roles = new Map<string, { surfaces: Set<string>; count: number }>();
+  const linked = Object.fromEntries(RECORD_LINKS.map((link) => [link, new Map<string, { surfaces: Set<string>; count: number }>()])) as Record<RecordLink, Map<string, { surfaces: Set<string>; count: number }>>;
+  const concepts = new Map<string, { surfaces: Set<string>; count: number }>();
   const names = new Map<string, number>();
-  const types: Record<string, number> = {};
-  const other: Record<string, number> = {};
+  const classes: Record<string, number> = {};
+  const events: Record<string, number> = {};
 
   for (const segment of segments) {
     if (typeof segment === 'string') continue;
-    for (const type of segment.types) types[type] = (types[type] ?? 0) + 1;
-    for (const [key, values] of Object.entries(segment.tokens)) for (const value of values) other[`${key}:${value}`] = (other[`${key}:${value}`] ?? 0) + 1;
-    if (segment.placeId) bump(places, segment.placeId, segment.surface);
-    if (segment.roleId) bump(roles, segment.roleId, segment.surface);
-    else if (segment.types.includes('Person') && /^\p{Lu}/u.test(segment.surface) && /\s/.test(segment.surface.trim())) {
+    for (const value of tokensOf(segment, 'nerClass')) classes[value] = (classes[value] ?? 0) + 1;
+    for (const value of tokensOf(segment, 'events')) events[value] = (events[value] ?? 0) + 1;
+    for (const link of RECORD_LINKS) for (const id of tokensOf(segment, link)) bump(linked[link], id, segment.surface);
+    for (const id of tokensOf(segment, 'thesaurus')) bump(concepts, id, segment.surface);
+    if (tokensOf(segment, 'nerClass').includes('per_name') && !linkOf(segment, 'person')) {
       const key = collapseWhitespace(segment.surface);
       names.set(key, (names.get(key) ?? 0) + 1);
     }
   }
 
-  const ranked = (map: Map<string, { surfaces: Set<string>; count: number }>) =>
+  const ranked = (map: Map<string, { surfaces: Set<string>; count: number }>): Counted[] =>
     [...map.entries()]
       .sort((a, b) => b[1].count - a[1].count)
       .slice(0, limit)
       .map(([id, v]) => ({ id, surfaces: [...v.surfaces].slice(0, 5), count: v.count }));
+  const sorted = (counts: Record<string, number>) => Object.fromEntries(Object.entries(counts).sort((a, b) => b[1] - a[1]));
 
   return {
-    places: ranked(places).map(({ id, ...rest }) => ({ placeId: id, ...rest })),
-    roles: ranked(roles).map(({ id, ...rest }) => ({ conceptId: id, ...rest })),
-    personNames: [...names.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([surface, count]) => ({ surface, count })),
-    annotationTypes: Object.fromEntries(Object.entries(types).sort((a, b) => b[1] - a[1])),
-    otherTokens: Object.fromEntries(Object.entries(other).sort((a, b) => b[1] - a[1]).slice(0, limit)),
+    linked: Object.fromEntries(RECORD_LINKS.map((link) => [link, ranked(linked[link])])) as Record<RecordLink, Counted[]>,
+    concepts: ranked(concepts),
+    unlinkedPersonNames: [...names.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([surface, count]) => ({ surface, count })),
+    classes: sorted(classes),
+    events: sorted(events),
   };
 }
 

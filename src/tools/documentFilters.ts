@@ -1,29 +1,22 @@
-// Parameters shared by search_documents and analyze_distribution, and how they become one
-// Elasticsearch query. Both tools must agree exactly, so that a distribution describes the same
-// result set the search returns.
+// Parameters shared by search_documents, analyze_distribution, count_mentions and map_documents,
+// and how they become one Elasticsearch query. The tools must agree exactly, so that a
+// distribution describes the same result set the search returns.
+//
+// Everything but a region is one query tree in the query language of the portal: the `query`
+// itself, and the other parameters as the fields they are (entities as ids, settlement:,
+// language:, inventory:, doctype:, year:). So the search link is that tree written out.
 
 import { z } from 'zod';
+import { compile, localIdOf, type Query } from '../globalise/compile.ts';
+import { FIELD_OF_KIND, fieldOf, hasPart, hasWildcard } from '../globalise/documentFields.ts';
 import { parseId } from '../globalise/ids.ts';
-import { regionIds, resolveChips, type Resolution } from '../globalise/lookup.ts';
-import { hasRegion, resolveRegion, settlementsIn, type RegionSpec } from '../globalise/places.ts';
-import { hasPart } from '../globalise/documentFields.ts';
-import {
-  buildDocumentQuery,
-  buildHighlightQuery,
-  buildTranslationHighlightQuery,
-  collectChips,
-  dateOverlap,
-  fieldClause,
-  fieldsInTranslation,
-  parse,
-  searchesTranslation,
-  type Chip,
-  type FieldKey,
-  type Node,
-} from '../globalise/query.ts';
-import { CAVEATS } from './common.ts';
-import { explainPlaces } from './placeExplanation.ts';
+import { countBody, countOf, esMsearch } from '../globalise/es.ts';
+import { recordNames, regionIds, resolveQuery, withNames, type RecordMatching, type Resolution } from '../globalise/lookup.ts';
+import { anyPlaceClause, hasRegion, resolveRegion, settlementsIn, type RegionSpec } from '../globalise/places.ts';
 import { portalSearch, type PortalSearch } from '../globalise/portalSearch.ts';
+import { leaves, marksText, parse, searchesTranslation, type Node } from '../globalise/query.ts';
+import { CAVEATS } from './common.ts';
+import { explainPlaces, type PlaceCriterion } from './placeExplanation.ts';
 
 export const regionShape = z
   .object({
@@ -43,18 +36,26 @@ export const documentFilterShape = {
     .string()
     .max(2000)
     .optional()
-    .describe('Search expression over the transcriptions (see globalise_about topic query_syntax): words, "phrases", wildcards*, fuzzy~1, AND/OR/NOT, (a b)~5 proximity, and fields such as place:GLOB2_937, within:NEW_ADMIN_1076 (any place in a region), role:koopman, profession:"military occupations" (with the occupations below it), annotation:Payment or annotation:"Conflict & violence", language:French, year:1680-1690. translation:( … ) searches what is between the brackets in the English machine translation instead (in English, words as written: no stemming). Write the transcription part in period Dutch; include spelling variants with OR.'),
+    .describe(
+      'Search expression in the query language of globalise.nl/search (see globalise_about topic query_syntax): words, "phrases", wildcards*, fuzzy~1, AND/OR/NOT, (a b)~5 proximity, x NOT IN place, and fields for what the text tags: person: place: origin: ship: organisation: polity: (a name finds the words in a tagged name; an id finds every mention linked to that record, e.g. place:GLOB2_937, person:Person_26454), profession: status: identity: attribute: commodity: shiptype: document: concept: (a label or id of a thesaurus concept, with the concepts below it), event:Arriving or event:"Conflict & violence", field:* for any; and for the document: title: year:1680-1690 doctype: archive: inventory: settlement: language:. within:<place> is any place in a region. translation:( … ) searches the English machine translation instead (words as written: no stemming). Write the transcription part in period Dutch; include spelling variants with OR.',
+    ),
   entities: z
     .array(z.string())
     .max(10)
     .optional()
-    .describe('Ids or URIs of reference records that must be mentioned (all of them): places (GLOB2_…), persons (Person_…), ships (gzm_ship…), organisations (ORG_…), polities (Polity_…) or thesaurus concepts (uuid). Places and concepts match by id (that exact place only; for the places inside or around it use region); persons/ships/organisations/polities by all recorded spellings.'),
+    .describe('Ids or URIs of reference records that must be mentioned (all of them): places (GLOB2_…), persons (Person_…), ships (gzm_ship…), organisations (ORG_…), polities (Polity_…) or thesaurus concepts (uuid). Each is found where the text links a mention to that record, in any spelling (a concept with the concepts below it). For the places inside or around a place use region.'),
   year_from: z.number().int().min(1500).max(1900).optional().describe('Earliest year (documents whose date range overlaps).'),
   year_to: z.number().int().min(1500).max(1900).optional().describe('Latest year.'),
   settlement: z.string().optional().describe('Place of writing (the settlement a document was sent from), by its name in the index, e.g. Batavia, Ceylon, Coromandel, Bengalen, "Kaap de Goede Hoop", Ternate. A document sent from more than one settlement is found by each. Wildcards allowed.'),
   language: z.string().optional().describe('Language of the document, by English name or ISO 639-3 code: Dutch/nld (nearly all), French/fra, English/eng, Latin/lat, Malay/msa, Portuguese/por, ... A document can have several.'),
   inventory: z.string().optional().describe('Inventory (volume) number, e.g. 1968.'),
-  document_type: z.string().optional().describe('Document type: thesaurus label (e.g. brief, resolutie, dagregister) or concept id.'),
+  document_type: z.string().optional().describe('Document type: thesaurus label (e.g. letter, resolution, daily journal) or concept id; narrower types included.'),
+  match_records: z
+    .enum(['links', 'links_and_names'])
+    .default('links')
+    .describe(
+      'How a record that is given by id (a person, place, ship, organisation or polity, in entities or after its field) is found. links: only the mentions that the Globalise data links to that record, in any spelling; this relies on the automatic linking. links_and_names: also its names (those of its record, and the spellings that the text links to it elsewhere) as words inside a tagged name, linked or not; this finds mentions that were not linked, and other persons, places or ships with the same name. This is the user\'s choice: the answer gives the number of documents for both in record_matching; tell the user and ask which they want.',
+    ),
   region: regionShape.optional(),
   region_applies_to: z
     .enum(['mentions', 'place_of_writing', 'either'])
@@ -71,110 +72,153 @@ export type DocumentFilterArgs = {
   language?: string;
   inventory?: string;
   document_type?: string;
+  match_records?: RecordMatching;
   region?: RegionSpec;
   region_applies_to?: 'mentions' | 'place_of_writing' | 'either';
 };
 
-const KIND_TO_FIELD: Record<string, FieldKey> = {
-  place: 'place',
-  person: 'person',
-  ship: 'ship',
-  group: 'organisation',
-  polity: 'polity',
-  thesaurus: 'concept',
-};
-
 export interface BuiltDocumentQuery {
-  query: Record<string, unknown>;
-  highlight: Record<string, unknown> | null;
-  /** What to mark in the English translation (the parts in translation:( … )), or null. */
-  translationHighlight: Record<string, unknown> | null;
-  /** Whether the search asks for words in the translation. */
-  searchesTranslation: boolean;
+  query: Query;
+  /** The whole search but its region, as one query tree with every id looked up. */
   tree: Node | null;
-  chips: Chip[];
+  /** Whether the search asks for something that the index marks in the transcription: words, mentions, events. */
+  marksText: boolean;
+  /** Whether the search asks for words in the English translation. */
+  searchesTranslation: boolean;
   resolutions: Resolution[];
   caveats: string[];
   /** Which place data and mentions the search used, what it left out, limitations; null without places. */
   placeExplanation: Record<string, unknown> | null;
+  /** The ids of the places that a place, a within: or a region of this search asks for. */
+  searchedPlaces: Set<string>;
+  /** How the records that the search gives by id were found, and what the other way finds; null without such records. */
+  recordMatching: Record<string, unknown> | null;
   /** The same search on globalise.nl/search, for the user to open and check. */
   portal: PortalSearch;
 }
 
-export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocumentQuery> {
-  const tree = parse(args.query ?? '');
-  const chips: Chip[] = [];
-  const unknown: string[] = [];
+const RECORD_MATCHING = {
+  links:
+    'links: only the mentions that the Globalise data links to the record, in any spelling. It relies on the automatic linking: mentions that were not linked are missed (organisations and polities are hardly linked), wrong links are included.',
+  links_and_names:
+    'links_and_names: also the names of the record and the spellings that the text links to it elsewhere, as words inside a tagged name (of a person, place, ship or organisation), linked or not. It finds mentions that were not linked, and also other persons, places or ships with the same name; a surname alone finds everyone of that name.',
+  ask: 'This is the user\'s choice, not yours. Unless the user has already chosen, tell them which of the two this search used and how many documents each finds, and ask whether to rely on the links of Globalise only or to include mentions by name and spelling as well; then pass match_records. Say in your answer which one a finding rests on.',
+} as const;
 
+/** The value of a parameter as the value of its field. */
+const valueOf = (text: string): Node => (hasWildcard(text) ? { type: 'wildcard', value: text } : /[^\p{L}\p{N}_.-]/u.test(text) ? { type: 'phrase', value: text } : { type: 'term', value: text });
+const field = (name: string, text: string): Node => ({ type: 'field', field: name, clause: valueOf(text.trim()) });
+
+export async function buildFromArgs(args: DocumentFilterArgs): Promise<BuiltDocumentQuery> {
+  const parsed = parse(args.query ?? '');
+  const clauses: Node[] = parsed.tree ? [parsed.tree] : [];
+
+  const unknown: string[] = [];
   for (const entity of args.entities ?? []) {
-    const parsed = parseId(entity);
-    const field = parsed ? KIND_TO_FIELD[parsed.kind] : undefined;
-    if (!parsed || !field) unknown.push(entity);
-    else chips.push({ fieldKey: field, value: parsed.id });
+    const id = parseId(entity);
+    const name = id ? FIELD_OF_KIND[id.kind] : undefined;
+    if (!id || !name) unknown.push(entity);
+    else clauses.push({ type: 'field', field: name, clause: { type: 'term', value: id.id } });
   }
   if (unknown.length) throw new Error(`Not a place, person, ship, organisation, polity or concept id: ${unknown.join(', ')}. Use search_reference_data to find ids.`);
 
-  if (args.settlement) chips.push({ fieldKey: 'settlement', value: args.settlement });
-  if (args.language) chips.push({ fieldKey: 'language', value: args.language });
-  if (args.inventory) chips.push({ fieldKey: 'inventory', value: args.inventory });
-  if (args.document_type) chips.push({ fieldKey: 'documenttype', value: args.document_type });
+  if (args.settlement?.trim()) clauses.push(field('settlement', args.settlement));
+  if (args.language?.trim()) clauses.push(field('language', args.language));
+  if (args.inventory?.trim()) clauses.push(field('inventory', args.inventory));
+  if (args.document_type?.trim()) clauses.push(field('doctype', args.document_type));
+  if (args.year_from !== undefined || args.year_to !== undefined) clauses.push({ type: 'year', from: args.year_from ?? 1500, to: args.year_to ?? 1900 });
 
-  const regionResolutions: Resolution[] = [];
-  const filters: Record<string, unknown>[] = [];
-  let regionHighlight: Record<string, unknown> | null = null;
+  const { tree: linked, resolved, resolutions } = await resolveQuery(clauses.length > 1 ? { type: 'and', clauses } : (clauses[0] ?? null));
+  for (const note of parsed.notes) resolutions.push({ field: 'query', input: args.query ?? '', method: note });
+
+  // A record that is given by id: by the mentions that are linked to it, or by its names as well.
+  const names = await recordNames(linked);
+  const matching: RecordMatching = args.match_records ?? 'links';
+  const named = linked && names.size ? withNames(linked, names) : linked;
+  const tree = matching === 'links_and_names' ? named : linked;
+  if (matching === 'links_and_names') {
+    for (const record of names.values()) {
+      const resolution = resolutions.find((r) => r.field === record.field && r.input === localIdOf(record.id));
+      if (resolution) resolution.method = `by identity and by name (match_records=links_and_names): the words that the text links to this record, and its ${record.recorded.length + record.linkedSpellings.length} names and spellings as words inside a tagged name, linked or not (record_matching lists them); homonyms are found too`;
+    }
+  }
+
+  // A region is no part of the query language: it is a clause next to the query.
+  const must: Query[] = [];
+  const searchedPlaces = new Set<string>([...resolved.regions.values()].flat());
   let regionSettlements: string[] | undefined;
+  const notInLink: string[] = [];
   if (hasRegion(args.region)) {
     const scope = args.region_applies_to ?? 'mentions';
     const mentions = scope === 'place_of_writing' ? null : await regionIds(args.region);
-    let written: Record<string, unknown> | null = null;
+    let written: Query | null = null;
     if (scope !== 'mentions') {
-      const region = await resolveRegion(args.region);
-      const settlements = await settlementsIn(region.members);
+      const settlements = await settlementsIn((await resolveRegion(args.region)).members);
       regionSettlements = settlements;
       written = settlements.length ? { bool: { should: settlements.map((name) => hasPart('settlement', name)), minimum_should_match: 1 } } : { match_none: {} };
-      regionResolutions.push({
+      resolutions.push({
         field: 'region (place of writing)',
         input: JSON.stringify(args.region),
         resolvedTo: settlements.length ? settlements.join(' | ') : 'no place of writing matches',
         method: 'places of writing (settlement field, by name) whose place record is in the region, or whose name equals a spelling of a place in it (homonyms can match); documents sent from several settlements count for each',
       });
     }
-    if (mentions) regionResolutions.push(mentions.resolution);
-    if (scope === 'mentions') chips.push({ fieldKey: 'within', value: mentions!.resolution.input, id: 'region', ids: mentions!.ids });
-    else if (scope === 'place_of_writing') filters.push(written!);
-    else {
-      const mentionsClause = fieldClause({ fieldKey: 'within', value: 'region', ids: mentions!.ids })!;
-      filters.push({ bool: { should: [mentionsClause, written!], minimum_should_match: 1 } });
-      regionHighlight = mentionsClause;
+    if (mentions) {
+      resolutions.push(mentions.resolution);
+      for (const id of mentions.ids) searchedPlaces.add(id);
     }
+    const inText = mentions ? anyPlaceClause(mentions.ids) : null;
+    must.push(inText && written ? { bool: { should: [inText, written], minimum_should_match: 1 } } : (inText ?? written)!);
+    notInLink.push(`region ${JSON.stringify(args.region)}${scope === 'mentions' ? '' : ` (${scope.replace(/_/g, ' ')})`}: the portal has no regions; the link searches without it`);
+  }
+  const toQuery = (of: Node | null): Query => {
+    const all = [...(of ? [compile(of, resolved)] : []), ...must];
+    return all.length > 1 ? { bool: { must: all } } : (all[0] ?? { match_all: {} });
+  };
+  const query = toQuery(tree);
+
+  // What the other way would find, so that the user can choose.
+  let recordMatching: Record<string, unknown> | null = null;
+  if (names.size) {
+    const [byLinks, byNames] = (await esMsearch([linked, named].map((of) => ({ index: 'documents' as const, body: countBody(toQuery(of)) })))).map((r) => ('error' in r ? null : countOf(r)));
+    recordMatching = {
+      used: matching,
+      documents_found: { links: byLinks, links_and_names: byNames },
+      records: [...names.values()].map((record) => ({
+        record: `${record.label} (${localIdOf(record.id)})`,
+        field: record.field,
+        names_of_the_record: record.recorded,
+        spellings_linked_to_it_in_the_text: record.linkedSpellings,
+      })),
+      what_each_finds: [RECORD_MATCHING.links, RECORD_MATCHING.links_and_names],
+      names_note: 'names_of_the_record are those of the reference data; spellings_linked_to_it_in_the_text are how linked mentions of it are written in a random sample of 100 of its documents (most frequent first; those seen once are left out). With links_and_names each is searched as words inside a tagged name.',
+      ask_the_user: RECORD_MATCHING.ask,
+    };
   }
 
-  const resolutions = [...(await resolveChips([...collectChips(tree), ...chips])), ...regionResolutions];
+  // What the search is about: its values as they were given, without the names added for a record.
+  const values = leaves(linked).filter((leaf) => leaf.field !== null && !leaf.inTranslation);
+  const by = (leaf: (typeof values)[number]) => fieldOf(leaf.field!).search.by;
+  const criteria: PlaceCriterion[] = [];
+  for (const leaf of values) {
+    const { name, search } = fieldOf(leaf.field!);
+    const isPlace = (search.by === 'mention' && search.link === 'place') || search.by === 'region' || name === 'settlement';
+    if (!isPlace || leaf.node.type === 'any' || leaf.node.type === 'year') continue;
+    const id = leaf.node.type === 'entity' ? localIdOf(leaf.node.id) : undefined;
+    if (id && search.by === 'mention') searchedPlaces.add(id);
+    criteria.push({ field: name as PlaceCriterion['field'], text: leaf.node.type === 'entity' ? leaf.node.label : leaf.node.value, ...(id ? { id } : {}) });
+  }
+
   const translation = searchesTranslation(tree);
-  const ignored = fieldsInTranslation(tree);
-  if (ignored.length) {
-    resolutions.push({ field: 'translation', input: ignored.join(' '), method: 'ignored: the translation has no annotations or metadata, so fields inside translation:( … ) are left out. Put them outside the brackets to search the transcription.' });
-  }
-  const dates = dateOverlap(args.year_from, args.year_to);
-  if (dates) filters.push(dates);
-  const query = buildDocumentQuery(tree, chips, filters);
-  const textHighlight = buildHighlightQuery(tree, chips);
-  const highlight = textHighlight && regionHighlight ? { bool: { should: [textHighlight, regionHighlight], minimum_should_match: 1 } } : (textHighlight ?? regionHighlight);
-  const translationHighlight = buildTranslationHighlightQuery(tree);
-
-  const allChips = [...collectChips(tree), ...chips];
+  const region = hasRegion(args.region) || values.some((leaf) => by(leaf) === 'region');
   const caveats: string[] = [CAVEATS.htr, CAVEATS.documents];
-  if (allChips.some((c) => ['person', 'ship', 'organisation', 'polity'].includes(c.fieldKey))) caveats.push(CAVEATS.names);
-  if (allChips.some((c) => ['place', 'within', 'role', 'annotation', 'concept', 'profession'].includes(c.fieldKey)) || hasRegion(args.region)) caveats.push(CAVEATS.annotations);
-  if (allChips.some((c) => c.fieldKey === 'within') || hasRegion(args.region)) caveats.push(CAVEATS.regions);
-  if (allChips.some((c) => ['role', 'concept', 'profession'].includes(c.fieldKey))) caveats.push(CAVEATS.roles);
+  if (values.some((leaf) => ['mention', 'link'].includes(by(leaf)))) caveats.push(CAVEATS.links);
+  if (values.some((leaf) => ['mention', 'link', 'concept', 'event', 'region'].includes(by(leaf)) && leaf.field !== 'doctype') || hasRegion(args.region)) caveats.push(CAVEATS.annotations);
+  if (region) caveats.push(CAVEATS.regions);
+  if (values.some((leaf) => by(leaf) === 'concept' && leaf.field !== 'doctype')) caveats.push(CAVEATS.concepts);
   if (translation) caveats.push(CAVEATS.translationSearch);
 
-  const placeExplanation = await explainPlaces({ chips: allChips, region: args.region, scope: args.region_applies_to, regionSettlements });
-  const regionNotInLink =
-    hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'mentions'
-      ? [`region ${JSON.stringify(args.region)} as place of writing: the portal has no regions yet; the link searches without it (add settlement: values by hand)`]
-      : [];
-  const portal = await portalSearch({ tree, chips, yearFrom: args.year_from, yearTo: args.year_to, notInLink: regionNotInLink });
-  return { query, highlight, translationHighlight, searchesTranslation: translation, tree, chips: allChips, resolutions, caveats, placeExplanation, portal };
+  const placeExplanation = await explainPlaces({ criteria, region: args.region, scope: args.region_applies_to, regionSettlements, withNames: matching === 'links_and_names' });
+  const portal = portalSearch({ tree, notInLink });
+  return { query, tree, marksText: marksText(tree) || (hasRegion(args.region) && (args.region_applies_to ?? 'mentions') !== 'place_of_writing'), searchesTranslation: translation, resolutions, caveats, placeExplanation, searchedPlaces, recordMatching, portal };
 }

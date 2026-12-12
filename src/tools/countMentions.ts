@@ -1,9 +1,10 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { config } from '../config.ts';
+import { config, type IndexKey } from '../config.ts';
 import { DATE_BEGIN } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { viewerUrlForDocument } from '../globalise/ids.ts';
+import { labelsFor } from '../globalise/lookup.ts';
 import { countEstimate, countExact, topEntries, type CorpusCount } from '../globalise/mentions.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
@@ -11,7 +12,7 @@ import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './d
 type Args = DocumentFilterArgs & { max_exact_documents?: number; sample_size?: number; top_documents?: number };
 
 const WHAT_COUNTS =
-  'A mention is one occurrence of a matching word, phrase or tagged entity in the transcription (a phrase counts once; place:<id> counts each tagged span). Counts come from the search highlighter and equal Elasticsearch term frequencies.';
+  'A mention is one occurrence in the transcription of what the search asks for: a word, a phrase, a tagged name, a mention linked to a record or concept, an event. The index marks every word that matched; a run of marked words with only white space between them is one mention (a name of four words is one). For words near each other, ( … )~N, only the words of a match are marked. Counts come from the search highlighter.';
 
 export function registerCountMentions(server: McpServer) {
   server.registerTool(
@@ -19,7 +20,7 @@ export function registerCountMentions(server: McpServer) {
     {
       title: 'Count mentions (not documents)',
       description:
-        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, place ids, role/annotation tags). Returns the total, the spellings actually matched (useful with wildcards), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval. A tag or id marks every word of a name; a run of such words counts as one mention. Words in the English translation (translation:( … )) narrow the documents but are not counted.',
+        'Counts how often the search terms occur in the transcriptions in total (search_documents and analyze_distribution count documents). Same filters as search_documents; the query or entities must contain something that occurs in the text (words, phrases, names, ids of records or concepts, events). Returns the total, the spellings actually matched (useful with wildcards, and with ids: every spelling linked to a person, place or concept), mentions per decade normalised by corpus size, and the documents with most mentions. Exact up to max_exact_documents matching documents, otherwise estimated from a random sample with a 95% interval. Every word of a name is marked; a run of such words counts as one mention. Words in the English translation (translation:( … )) narrow the documents but are not counted.',
       inputSchema: {
         ...documentFilterShape,
         max_exact_documents: z.number().int().min(10).max(2000).default(500).describe('Count every document when the search matches at most this many; otherwise estimate from a sample.'),
@@ -30,11 +31,11 @@ export function registerCountMentions(server: McpServer) {
     },
     safe(async (args: Args) => {
       const built = await buildFromArgs(args);
-      if (!built.highlight) {
+      if (!built.marksText) {
         throw new Error(
           built.searchesTranslation
-            ? 'count_mentions counts occurrences in the Dutch transcription, and this search only has words in the translation (translation:( … )). Add the Dutch words, an entity id or an annotation type to count, or use search_documents for the documents whose translation matches.'
-            : 'Nothing in this search occurs in the text (only filters such as year, settlement or document type). Add words, a phrase, an entity id or an annotation type to count mentions of.',
+            ? 'count_mentions counts occurrences in the Dutch transcription, and this search only has words in the translation (translation:( … )). Add the Dutch words, a name, an id or an event to count, or use search_documents for the documents whose translation matches.'
+            : 'Nothing in this search occurs in the text (only filters such as year, settlement or document type). Add words, a phrase, a name, an id or an event to count mentions of.',
         );
       }
 
@@ -44,8 +45,8 @@ export function registerCountMentions(server: McpServer) {
       const result: CorpusCount = documents === 0
         ? { mode: 'exact', documents: 0, mentions: 0, documentsCounted: 0, tally: { total: 0, byTerm: new Map(), bySurface: new Map() }, perDocument: [] }
         : documents <= maxExact
-          ? await countExact(built.query, built.highlight, documents)
-          : await countEstimate(built.query, built.highlight, documents, Math.min(args.sample_size ?? 300, documents));
+          ? await countExact(built.query, documents)
+          : await countEstimate(built.query, documents, Math.min(args.sample_size ?? 300, documents));
 
       const counts = result.perDocument.map((d) => d.mentions).sort((a, b) => a - b);
       const exact = result.mode === 'exact';
@@ -65,7 +66,7 @@ export function registerCountMentions(server: McpServer) {
         per_document: counts.length
           ? { mean: round(result.tally.total / counts.length), median: counts[Math.floor(counts.length / 2)], max: counts.at(-1), ...(exact ? {} : { based_on: 'sample' }) }
           : null,
-        by_query_term: topEntries(result.tally.byTerm, 20).map((e) => ({ term: e.key, mentions: e.count })),
+        by_query_term: await labelled(topEntries(result.tally.byTerm, 20)),
         spellings_found: topEntries(result.tally.bySurface, 40).map((e) => ({ spelling: e.key, mentions: e.count })),
         ...(exact && documents ? { by_decade: await byDecade(result) } : {}),
         top_documents: [...result.perDocument]
@@ -76,6 +77,7 @@ export function registerCountMentions(server: McpServer) {
         what_counts: WHAT_COUNTS,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
+        ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         provenance: provenance(
           [`${config.searchBase}/${config.documentsIndex}/_search`],
@@ -88,6 +90,23 @@ export function registerCountMentions(server: McpServer) {
 }
 
 const round = (n: number) => Math.round(n * 10) / 10;
+
+/** The index with the records of each kind of token that links a word to a record or concept. */
+const INDEX_OF_TOKEN: Record<string, IndexKey> = { thesaurus: 'concepts', place: 'places', person: 'persons', ship: 'ships', group: 'organisations', polity: 'polities' };
+
+/** The terms that matched, each token of a record or concept (thesaurus:<id>, person:<id>) with its label. */
+async function labelled(terms: Array<{ key: string; count: number }>) {
+  const parsed = terms.map(({ key }) => /^(thesaurus|place|person|ship|group|polity):(\S+)$/.exec(key));
+  const labels = new Map<string, string | null>();
+  await Promise.all(
+    Object.keys(INDEX_OF_TOKEN).map(async (kind) => {
+      const ids = parsed.filter((match) => match?.[1] === kind).map((match) => match![2]);
+      if (!ids.length) return;
+      for (const [id, label] of await labelsFor(INDEX_OF_TOKEN[kind], ids).catch(() => new Map<string, string | null>())) labels.set(`${kind}:${id}`, label);
+    }),
+  );
+  return terms.map(({ key, count }) => ({ term: key, ...(labels.get(key) ? { label: labels.get(key) } : {}), mentions: count }));
+}
 
 /** Mentions per decade, next to the corpus size of that decade (documents), to normalise. */
 async function byDecade(result: CorpusCount) {

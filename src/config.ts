@@ -25,22 +25,20 @@ export const config = {
   websiteBase: env('GLOBALISE_WEBSITE_BASE', 'https://github.com/globalise-huygens/globalise-portal-content/blob/main/pages'),
 
   /**
-   * The documents index. The search names the dated index of 9 December 2026 itself: the alias
-   * `documents` stays on the index before it (other tokens, other date fields) until the portal
-   * moves it. A next version of the same structure only needs this name (or the variable), and
-   * `documents` once the alias is on an index with this structure.
+   * The documents index: the one of 10 December 2026, whose text has tokens for the classes of
+   * what is tagged, the event ontology and the records and concepts that the tags are linked to
+   * (src/globalise/documentFields.ts). The search names the dated index itself, as the portal does:
+   * the alias `documents` stays on an earlier index, with other tokens, until the portal moves it.
+   * A next version of the same structure only needs this name (or the variable).
    */
-  documentsIndex: env('GLOBALISE_DOCUMENTS_INDEX', 'annotated-documents.2026.12.09'),
+  documentsIndex: env('GLOBALISE_DOCUMENTS_INDEX', 'annotated-documents.2026.12.10'),
 
   /** Timeout for a single upstream request. */
   requestTimeoutMs: envInt('GLOBALISE_REQUEST_TIMEOUT_MS', 30_000),
   /** Upper bound on simultaneous upstream requests from this process (all users together). */
   maxConcurrentUpstream: envInt('GLOBALISE_MAX_CONCURRENT_UPSTREAM', 8),
-  /**
-   * Largest request body that the search server takes (nginx answers 500 above about 10.5 KB).
-   * Larger bodies are sent gzipped; a body that is still too large is not sent and says why.
-   */
-  maxRequestBytes: envInt('GLOBALISE_MAX_REQUEST_BYTES', 10_000),
+  /** Largest request body, gzipped, that the search server takes (1 MiB; measured by the portal on 11 December 2026). */
+  maxRequestBytes: envInt('GLOBALISE_MAX_REQUEST_BYTES', 1_000_000),
   /** Largest JSON-LD record we parse; some ship records are several MB. */
   maxRecordBytes: envInt('GLOBALISE_MAX_RECORD_BYTES', 25_000_000),
   /** Entries kept in the in-memory response cache. */

@@ -1,40 +1,31 @@
 // Counting mentions (occurrences) rather than documents.
 //
 // Elasticsearch has no aggregation for term frequencies, and the term vectors API is blocked by
-// the search proxy. The annotated highlighter, however, marks every matching span with
-// `_hit_term=…`. With tiny fragments it returns just the matches (about 5% of the full text) and
-// the marker count equals Lucene's term frequency (checked against `explain` freq, also on the
-// largest document of 2.9M characters). A phrase counts once per occurrence.
+// the search proxy. The annotated highlighter, however, marks every word that the query matched
+// with `_hit_term=…`: for a word or a token every occurrence, for words near each other or inside
+// a mention (an `intervals` query) only the words of a match. With short fragments it returns
+// just the passages around the matches.
 //
-// Since the index of 9 December 2026 every word of a name carries the tokens itself, so a tag or
-// id (placeId:…) marks each word: "Kaap de Goede Hoop" is four marks. A run of marks with the same
-// term, with only white space between them, counts as one mention. The fragments are short
-// passages around the hits (not single words), so that the words of a name come in one fragment;
-// a name that a fragment boundary cuts is joined again when one fragment ends with the hit and the
-// next starts with it. That rule can join two mentions in different passages that happen to meet
-// it; it is rare, and the count is then one too low.
+// Every word of a name carries its tokens itself, and the words of a phrase are marked one by one,
+// so "Kaap de Goede Hoop" is four marks. A run of marked words with only white space between them
+// counts as one mention. The fragments are short passages around the hits (not single words), so
+// that the words of a name come in one fragment; a name that a fragment boundary cuts is joined
+// again when one fragment ends with a hit and the next starts with a hit of the same term. Two
+// different words that are searched and stand right next to each other (no comma between them)
+// count as one mention too; that is rare.
 
+import { BETWEEN_WORDS, parseWords } from './annotatedText.ts';
 import { DATE_BEGIN } from './documentFields.ts';
 import { esSearch, type EsQuery } from './es.ts';
-import { parseWords } from './annotatedText.ts';
 
-/** Highlight settings that return the passages around the hits, and nothing else. */
-export function mentionHighlight(highlightQuery: EsQuery) {
-  return {
-    fields: {
-      annotatedText: {
-        type: 'annotated',
-        fragment_size: 40,
-        number_of_fragments: 10_000,
-        highlight_query: highlightQuery,
-      },
-    },
-  };
+/** Highlight settings that return the passages around the hits of a query, and nothing else. */
+export function mentionHighlight(query: EsQuery) {
+  return { fields: { annotatedText: { type: 'annotated', fragment_size: 40, number_of_fragments: 10_000, highlight_query: query } } };
 }
 
 export interface MentionTally {
   total: number;
-  /** Per query term that matched (as Elasticsearch reports it), e.g. "timmerman", "placeId:GLOB2_937". */
+  /** Per query term that matched (as Elasticsearch reports it), e.g. "timmerman", "place:GLOB2_937". */
   byTerm: Map<string, number>;
   /** Per surface form as written in the text, lowercased: the actual spellings found. */
   bySurface: Map<string, number>;
@@ -42,16 +33,14 @@ export interface MentionTally {
 
 export const emptyTally = (): MentionTally => ({ total: 0, byTerm: new Map(), bySurface: new Map() });
 
-// Between two words of one name: spaces, at most one line break.
-const BETWEEN_WORDS = /^[ \t]*\n?[ \t]*$/;
-
-/** Counts the mentions in highlight fragments (in the order of the text): a run of hits with the same term is one. */
+/** Counts the mentions in highlight fragments (in the order of the text): a run of marked words is one. */
 export function tallyFragments(fragments: string[], into: MentionTally = emptyTally()): MentionTally {
-  let open: { term: string; surface: string } | null = null;
+  let open: { terms: string[]; surface: string } | null = null;
   const close = () => {
     if (!open) return;
     into.total += 1;
-    into.byTerm.set(open.term, (into.byTerm.get(open.term) ?? 0) + 1);
+    const term = open.terms.join(' ');
+    into.byTerm.set(term, (into.byTerm.get(term) ?? 0) + 1);
     const surface = open.surface.replace(/\s+/g, ' ').trim().toLowerCase();
     into.bySurface.set(surface, (into.bySurface.get(surface) ?? 0) + 1);
     open = null;
@@ -66,11 +55,14 @@ export function tallyFragments(fragments: string[], into: MentionTally = emptyTa
         continue;
       }
       const term = segment.hitTerm ?? '';
-      const continues = open !== null && (open as { term: string }).term === term && (atStart ? !between.trim() : BETWEEN_WORDS.test(between));
-      if (continues) open!.surface += ` ${segment.surface}`;
-      else {
+      const run = open as { terms: string[]; surface: string } | null;
+      // Within a passage any marked words next to each other; over the boundary of two passages only the same term.
+      if (run && (atStart ? !between.trim() && run.terms.at(-1) === term : BETWEEN_WORDS.test(between))) {
+        run.surface += ` ${segment.surface}`;
+        if (!run.terms.includes(term)) run.terms.push(term);
+      } else {
         close();
-        open = { term, surface: segment.surface };
+        open = { terms: [term], surface: segment.surface };
       }
       between = '';
       atStart = false;
@@ -93,14 +85,14 @@ export const topEntries = (map: Map<string, number>, n: number) =>
   [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([key, count]) => ({ key, count }));
 
 /** Mention tallies for specific documents (by persistent URI) under a query. */
-export async function mentionsForDocuments(query: EsQuery, highlightQuery: EsQuery, uris: string[]): Promise<Map<string, MentionTally>> {
+export async function mentionsForDocuments(query: EsQuery, uris: string[]): Promise<Map<string, MentionTally>> {
   const out = new Map<string, MentionTally>();
   if (!uris.length) return out;
   const data = await esSearch<{ id: string }>('documents', {
     size: uris.length,
     _source: ['id'],
     query: { bool: { must: [query], filter: [{ terms: { id: uris } }] } },
-    highlight: mentionHighlight(highlightQuery),
+    highlight: mentionHighlight(query),
   });
   for (const hit of data.hits.hits) out.set(hit._source.id, tallyFragments(hit.highlight?.annotatedText ?? []));
   return out;
@@ -130,7 +122,7 @@ export interface CorpusCount {
 const SOURCE = ['id', 'identifier', 'title', DATE_BEGIN, 'settlement'];
 
 /** Counts every matching document, in batches (search_after on the id keyword). */
-export async function countExact(query: EsQuery, highlightQuery: EsQuery, documents: number, batch = 100): Promise<CorpusCount> {
+export async function countExact(query: EsQuery, documents: number, batch = 100): Promise<CorpusCount> {
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];
   let after: unknown[] | undefined;
@@ -141,7 +133,7 @@ export async function countExact(query: EsQuery, highlightQuery: EsQuery, docume
       query,
       sort: [{ id: 'asc' }],
       ...(after ? { search_after: after } : {}),
-      highlight: mentionHighlight(highlightQuery),
+      highlight: mentionHighlight(query),
     });
     const hits = data.hits.hits as Array<(typeof data.hits.hits)[number] & { sort?: unknown[] }>;
     for (const hit of hits) {
@@ -162,12 +154,12 @@ export async function countExact(query: EsQuery, highlightQuery: EsQuery, docume
  * corrected). Mention counts are skewed (a few long registers mention a term hundreds of times),
  * so the interval is approximate.
  */
-export async function countEstimate(query: EsQuery, highlightQuery: EsQuery, documents: number, sampleSize: number, seed = 20_250_101): Promise<CorpusCount> {
+export async function countEstimate(query: EsQuery, documents: number, sampleSize: number, seed = 20_250_101): Promise<CorpusCount> {
   const data = await esSearch<Record<string, string>>('documents', {
     size: sampleSize,
     _source: SOURCE,
     query: { function_score: { query, random_score: { seed, field: '_seq_no' }, boost_mode: 'replace' } },
-    highlight: mentionHighlight(highlightQuery),
+    highlight: mentionHighlight(query),
   });
   const tally = emptyTally();
   const perDocument: CountedDocument[] = [];

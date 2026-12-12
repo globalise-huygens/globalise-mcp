@@ -8,7 +8,7 @@ import { hasRegion, placeCountsInResult, placeGraph, regionOf, type PlaceNode } 
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
-const DIMENSIONS = ['decade', 'year', 'settlement', 'language', 'place', 'document_type', 'profession', 'archive_series'] as const;
+const DIMENSIONS = ['decade', 'year', 'settlement', 'language', 'place', 'document_type', 'archive_series'] as const;
 type Dimension = (typeof DIMENSIONS)[number];
 
 type Args = DocumentFilterArgs & { dimensions?: Dimension[]; top?: number; archive_depth?: number };
@@ -21,8 +21,6 @@ function aggsFor(dimensions: Dimension[], top: number, archiveDepth: number): Re
     if (dim === 'settlement') aggs.settlement = { terms: { field: 'settlement', size: 2000, missing: '' } };
     if (dim === 'language') aggs.language = { terms: { field: 'language', size: 200, missing: '' } };
     if (dim === 'document_type') aggs.document_type = { terms: { field: 'documentTypeIdPaths.tree', size: top } };
-    // Skip the broadest levels of the profession hierarchy ("Beroepen" tells nobody much).
-    if (dim === 'profession') aggs.profession = { terms: { field: 'professionIdPaths.tree', size: top, include: '([^|]+\\|){2,}[^|]+' } };
     if (dim === 'archive_series') {
       aggs.archive_series = {
         terms: { field: 'eadIdPaths.tree', size: top, include: `([^|]+\\|){${archiveDepth - 1}}[^|]+` },
@@ -49,10 +47,10 @@ export function registerAnalyzeDistribution(server: McpServer) {
     {
       title: 'Analyse how results are distributed',
       description:
-        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, languages, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types, professions and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
+        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, languages, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
       inputSchema: {
         ...documentFilterShape,
-        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(8).default(['decade', 'settlement']),
+        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(7).default(['decade', 'settlement']),
         top: z.number().int().min(3).max(50).default(15).describe('Buckets per dimension (time dimensions are always complete).'),
         archive_depth: z.number().int().min(2).max(7).default(5).describe('Level in the archive hierarchy for archive_series (5 = series such as "Overgekomen brieven en papieren"; 7 ≈ inventory).'),
       },
@@ -123,8 +121,8 @@ export function registerAnalyzeDistribution(server: McpServer) {
         });
       }
 
-      for (const dim of ['document_type', 'profession'] as const) {
-        if (!dimensions.includes(dim)) continue;
+      if (dimensions.includes('document_type')) {
+        const dim = 'document_type';
         const buckets = r[dim]?.buckets ?? [];
         const ids = buckets.flatMap((b: any) => String(b.key).split('|'));
         const labels = await conceptLabels(ids);
@@ -151,9 +149,6 @@ export function registerAnalyzeDistribution(server: McpServer) {
       }
 
       const notes: string[] = [];
-      if (dimensions.includes('profession') && !(c.profession?.buckets ?? []).length) {
-        notes.push('profession: the current documents index has no document-level professions (professionIdPaths is empty), so this dimension is empty. Count a profession in the text with search_documents or count_mentions and profession:<concept>.');
-      }
       if (dimensions.includes('settlement')) notes.push('settlement: a document sent from more than one settlement counts for each of them.');
       if (dimensions.includes('language')) notes.push('language: a document can have more than one language and then counts for each.');
 
@@ -165,6 +160,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         share_of_corpus: `${rate(matched, corpusTotal)} per 1000`,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
+        ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         distributions: out,
         ...(notes.length ? { notes } : {}),
