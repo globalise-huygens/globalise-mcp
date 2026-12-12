@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config, INDICES, type IndexKey } from '../config.ts';
-import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
+import { esSearch, type EsQuery } from '../globalise/es.ts';
 import { linkOf, parseWords } from '../globalise/annotatedText.ts';
 import { compile } from '../globalise/compile.ts';
 import { localId, recordPage, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';

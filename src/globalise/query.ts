@@ -712,7 +712,7 @@ export function rewrite(node: Node, change: (node: Node, field: string | null) =
 
 /** Whether the tree asks for something that is marked in the transcription: words, mentions, events (outside NOT). */
 export function marksText(tree: Node | null): boolean {
-  return leaves(tree).some(({ field, node, negated, inTranslation }) => {
+  return leaves(tree).some(({ field, negated, inTranslation }) => {
     if (negated || inTranslation) return false;
     if (field === null) return true;
     const { search } = fieldOf(field);

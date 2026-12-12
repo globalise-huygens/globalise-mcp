@@ -6,7 +6,7 @@ import { esSearch } from '../globalise/es.ts';
 import { viewerUrlForDocument } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { countEstimate, countExact, topEntries, type CorpusCount } from '../globalise/mentions.ts';
-import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
+import { indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
 type Args = DocumentFilterArgs & { max_exact_documents?: number; sample_size?: number; top_documents?: number };

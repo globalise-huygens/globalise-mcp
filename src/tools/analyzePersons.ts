@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config, INDICES } from '../config.ts';
 import { conceptLabels, conceptRecord, resolveConceptInput, type ResolvedConcept } from '../globalise/concepts.ts';
 import { esSearch, type EsQuery } from '../globalise/es.ts';
-import { localId, recordPage, uriFor, wayLeaves } from '../globalise/ids.ts';
+import { localId, recordPage, wayLeaves } from '../globalise/ids.ts';
 import { placeGraph, placeName, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
 import { conceptClause, displayName, namePatternClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
 import { portalSearch } from '../globalise/portalSearch.ts';

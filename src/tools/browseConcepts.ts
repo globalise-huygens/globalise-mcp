@@ -9,7 +9,7 @@ import { LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { conceptClause } from '../globalise/records.ts';
 import { esMsearch } from '../globalise/es.ts';
-import { recordPage, uriFor } from '../globalise/ids.ts';
+import { recordPage } from '../globalise/ids.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = { concept?: string; offset?: number; limit?: number };
