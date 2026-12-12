@@ -7,6 +7,13 @@ const envInt = (key: string, fallback: number): number => {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 
+function usageLogUrl(): string | undefined {
+  const value = process.env.GLOBALISE_USAGE_LOG_URL?.trim();
+  if (value === 'off') return undefined;
+  if (value) return value;
+  return process.env.NODE_ENV === 'production' ? `${env('GLOBALISE_PORTAL_BASE', 'https://globalise.nl')}/api/mcp-log` : undefined;
+}
+
 export const config = {
   /** Elasticsearch proxy with the documents index and the *-objects indices of the reference data. */
   searchBase: env('GLOBALISE_SEARCH_BASE', 'https://search.globalise.nl'),
@@ -47,6 +54,13 @@ export const config = {
   cacheEntries: envInt('GLOBALISE_CACHE_ENTRIES', 500),
   /** How long cached upstream responses are reused. */
   cacheTtlMs: envInt('GLOBALISE_CACHE_TTL_MS', 15 * 60_000),
+
+  /**
+   * Where the usage log goes (README, "Usage log"): the portal keeps the tool calls without who
+   * made them. On by default in the container (NODE_ENV=production), off elsewhere; "off" turns
+   * it off.
+   */
+  usageLogUrl: usageLogUrl(),
 
   userAgent: env('GLOBALISE_USER_AGENT', 'globalise-mcp/0.1 (+https://globalise.nl)'),
 } as const;
