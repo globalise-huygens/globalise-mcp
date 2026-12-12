@@ -20,7 +20,7 @@ import { LruCache } from '../util/cache.ts';
 import { linkedQuery, lookupKey, nothingResolved, type Resolved } from './compile.ts';
 import { ENTITY_CLASSES, fieldOf, findEventToken, languageCode, languageName, recordOf, settlementParts, type FieldSearch } from './documentFields.ts';
 import { countBody, countOf, esMsearch, esSearch } from './es.ts';
-import { esId, localId, parseId, type EntityKind } from './ids.ts';
+import { esId, localId, parseId, wayLevels, type EntityKind } from './ids.ts';
 import { resolveRegion, type RegionSpec } from './places.ts';
 import { countEstimate } from './mentions.ts';
 import { leaves, rewrite, type Node } from './query.ts';
@@ -48,16 +48,6 @@ export async function variantsFor(index: IndexKey, id: string): Promise<string[]
   return hit ? allNames(index, hit._source) : [];
 }
 
-/** Finds the thesaurus concept for a typed label (exact label preferred). */
-export async function resolveConcept(value: string): Promise<{ id: string; label: string } | null> {
-  const data = await esSearch<{ title: unknown; label?: unknown }>('concepts', { size: 30, _source: ['title', 'label'], query: { match_phrase: { title: value } } });
-  const key = value.trim().toLowerCase();
-  const hits = data.hits.hits;
-  const exact = hits.find((hit) => allNames('concepts', hit._source).some((t) => t.toLowerCase() === key));
-  const best = exact ?? hits[0];
-  return best ? { id: localId(best._id), label: displayName('concepts', best._source, localId(best._id)) } : null;
-}
-
 // --- Concepts -----------------------------------------------------------------------------
 
 // As many concepts or records as a typed name is looked up for. A name that more of them have is
@@ -77,16 +67,27 @@ const belowRoots = (roots: readonly string[]) => ({ terms: { 'conceptPath.tree':
 const MAX_BELOW = 10_000;
 
 /**
- * The given concepts with every concept below them. The portal names only those of them that a
- * text is tagged with, which it counts once an hour; here all of them are named, which finds the
- * same: a concept that no text is tagged with matches nothing.
+ * Each of the given concepts with every concept below it, in one request: the concepts that a
+ * search for it names. The portal names only those of them that a text is tagged with, which it
+ * counts once an hour; here all of them are named, which finds the same: a concept that no text is
+ * tagged with matches nothing.
  */
-export async function conceptsWithBelow(ids: string[]): Promise<string[]> {
-  if (!ids.length) return [];
-  const data = await esSearch('concepts', { size: MAX_BELOW, track_total_hits: true, _source: false, query: atOrBelow(ids) });
+export async function conceptFamilies(ids: string[]): Promise<Map<string, string[]>> {
+  const families = new Map(ids.map((id) => [id, new Set([id])]));
+  if (!ids.length) return new Map();
+  const data = await esSearch<{ conceptPath?: string[] }>('concepts', { size: MAX_BELOW, track_total_hits: true, _source: ['conceptPath'], query: atOrBelow(ids) });
   // A part of the concepts would be a search for a part of the group, without a word about it.
-  if (data.hits.total.value > data.hits.hits.length) throw new Error(`This concept has ${data.hits.total.value} concepts below it; a search names ${MAX_BELOW} at most. Search a narrower concept (browse_concepts shows what is below it).`);
-  return [...new Set([...ids, ...data.hits.hits.map((hit) => localId(hit._id))])];
+  if (data.hits.total.value > data.hits.hits.length) throw new Error(`These concepts have ${data.hits.total.value} concepts below them; a search names ${MAX_BELOW} at most. Search a narrower concept (browse_concepts shows what is below one).`);
+  for (const hit of data.hits.hits) {
+    // A way ends at the concept itself: it is below every concept on a way to it.
+    for (const way of hit._source.conceptPath ?? []) for (const level of wayLevels(way)) families.get(level)?.add(localId(hit._id));
+  }
+  return new Map([...families].map(([id, family]) => [id, [...family]]));
+}
+
+/** The given concepts with every concept below them. */
+export async function conceptsWithBelow(ids: string[]): Promise<string[]> {
+  return [...new Set([...(await conceptFamilies(ids)).values()].flat())];
 }
 
 function tooMany(text: string, total: number, most: number): Error {

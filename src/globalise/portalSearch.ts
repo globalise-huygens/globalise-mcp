@@ -24,11 +24,8 @@ export interface PortalSearch {
   differences?: string[];
 }
 
-/** The tabs of the portal's search page, by the MCP's name for an index. */
-export const PORTAL_TABS: Record<string, string> = {
-  persons: 'persons', places: 'places', ships: 'ships', organisations: 'organisations',
-  polities: 'polities', conversions: 'conversions', concepts: 'concepts',
-};
+/** The tabs with records of the portal's search page: they have the names of the kinds here. */
+export const PORTAL_TABS: ReadonlySet<string> = new Set(['persons', 'places', 'ships', 'organisations', 'polities', 'conversions', 'concepts']);
 
 const escapeMarkdown = (text: string) => text.replace(/([\\`*_[\]<>|~])/g, '\\$1');
 

@@ -5,8 +5,7 @@ import { renderFragment, viewerHitQuery, viewerSnippet, type TextFormat } from '
 import { conceptLabels } from '../globalise/concepts.ts';
 import { DATE_BEGIN, DATE_END, DOCUMENT_SOURCE, languageName, settlementParts, TRANSLATION_FIELD } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
-import { localId, parseId, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
-import { recordPage } from '../globalise/referenceContext.ts';
+import { localId, parseId, recordPage, uriFor, viewerUrlForDocument } from '../globalise/ids.ts';
 import { documentTranslations, locateTranslationSnippets } from '../globalise/translations.ts';
 import { mentionsForDocuments, topEntries, type MentionTally } from '../globalise/mentions.ts';
 import { placeGraph, placesInDocuments, type DocumentPlace, type PlaceGraph } from '../globalise/places.ts';

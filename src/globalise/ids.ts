@@ -144,10 +144,6 @@ export function documentContainsScan(documentId: string, scanId: string): boolea
   return n >= Number(doc[3]) && n <= Number(doc[4]);
 }
 
-export function documentInventory(documentId: string): string | null {
-  return DOCUMENT_RE.exec(documentId)?.[2] ?? SCAN_RE.exec(documentId)?.[2] ?? null;
-}
-
 // --- Links into the Globalise viewer -----------------------------------------------------------
 // The viewer's paths name an inventory, a scan or a document by their page numbers
 // (createViewerPath in the portal's @globalise/common/uri):
@@ -200,10 +196,19 @@ export function viewerUrlForDocument(documentId: string, highlight?: ViewerHighl
 }
 
 /**
- * The portal's object card for any reference record (person, place, ship, concept, ...): the
- * address of the record with the portal as host (createObjectCardPath in the portal).
+ * The page of a reference record or concept on the portal, its object card: the address of the
+ * record with the portal as host (createObjectCardPath in the portal). The one place that makes it.
  */
-export const objectCardUrl = (uri: string): string => `${config.portalBase}/hdl:20.500.14722/${uri.slice(uri.lastIndexOf('/') + 1)}`;
+export const recordPage = (kind: EntityKind, id: string): string => `${config.portalBase}/hdl:20.500.14722/${kind}:${localId(id)}`;
+
+/** The kinds of record that have such a page. */
+export const hasRecordPage = (kind: EntityKind): boolean => ['person', 'place', 'ship', 'group', 'polity', 'thesaurus', 'conversion'].includes(kind);
+
+/** An address of the Globalise data, on the host of now or the one before it. */
+export const isGlobaliseUri = (id: unknown): id is string => typeof id === 'string' && /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//.test(id);
+
+/** Opens an inventory (a volume) in the viewer, at its first scan. */
+export const viewerUrlForInventory = (inventory: string): string => viewerPath(inventory);
 
 /** IIIF Image API URL for a scaled version or a region of an image service. */
 export function iiifImageUrl(serviceId: string, options: { region?: string; width?: number } = {}): string {

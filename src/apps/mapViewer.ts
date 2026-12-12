@@ -465,7 +465,8 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     const filters = Object.assign({}, data.filters || {});
     // A place of writing is searched as the settlement, a place mentioned as an entity.
     if (p.settlement) filters.settlement = p.settlement;
-    else filters.entities = [...(filters.entities || []), p.id].slice(0, 10);
+    // The place itself is always among them (a search takes ten).
+    else filters.entities = [...(filters.entities || []).slice(0, 9), p.id];
     try {
       const result = await request('tools/call', { name: 'search_documents', arguments: { ...filters, page_size: 8, snippets_per_document: 1, snippet_format: 'plain', places_per_document: 0, count_mentions: false } });
       if (result && result.isError) throw { message: (result.content && result.content[0] && result.content[0].text) || 'error' };

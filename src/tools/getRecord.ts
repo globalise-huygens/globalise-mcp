@@ -1,22 +1,22 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
-import { anyToken, linkedQuery } from '../globalise/compile.ts';
-import { conceptToken } from '../globalise/documentFields.ts';
-import { conceptsWithBelow, variantsFor } from '../globalise/lookup.ts';
-import { indexSummary } from '../globalise/referenceContext.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
-import { manifestUri, objectCardUrl, parseId, uriFor, viewerUrlForDocument, type EntityKind } from '../globalise/ids.ts';
+import { hasRecordPage, manifestUri, parseId, recordPage, uriFor, viewerUrlForDocument, viewerUrlForInventory, type EntityKind } from '../globalise/ids.ts';
 import { recordProperty, summariseRecord } from '../globalise/linkedart.ts';
-import { broaderChains, placeGraph, placeName } from '../globalise/places.ts';
-import { conceptClause, INDEX_OF_KIND, recordKey, referenceRecordsAt, yearSpan } from '../globalise/records.ts';
-import { conceptLabels } from '../globalise/concepts.ts';
-import { wayLeaves } from '../globalise/ids.ts';
+import { variantsFor } from '../globalise/lookup.ts';
+import { broaderChains, placeGraph } from '../globalise/places.ts';
+import { conceptClause, INDEX_OF_KIND, referenceRecordsAt } from '../globalise/records.ts';
+import { indexSummary } from '../globalise/referenceContext.ts';
 import { inventoryInfo } from '../globalise/scan.ts';
+import { linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { fetchJson } from '../util/http.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = { id: string; property?: string; offset?: number; limit?: number };
+
+/** As many characters as the items of one property are given in. */
+const MAX_PROPERTY_CHARS = 40_000;
 
 
 export function registerGetRecord(server: McpServer) {
@@ -46,13 +46,24 @@ export function registerGetRecord(server: McpServer) {
       const record = await fetchJson<Record<string, any>>(parsed.uri);
 
       if (args.property) {
-        const page = recordProperty(record, args.property, args.offset ?? 0, args.limit ?? 10);
+        const offset = args.offset ?? 0;
+        const page = recordProperty(record, args.property, offset, args.limit ?? 10);
+        // An item of a record can be thousands of lines (a voyage with all its events): to a budget.
+        const items: unknown[] = [];
+        let used = 0;
+        for (const item of page.items) {
+          const size = JSON.stringify(item).length;
+          if (items.length && used + size > MAX_PROPERTY_CHARS) break;
+          items.push(size > MAX_PROPERTY_CHARS ? `${JSON.stringify(item).slice(0, MAX_PROPERTY_CHARS)}… (this item is cut: it is ${size} characters)` : item);
+          used += size;
+        }
         return json({
           uri: parsed.uri,
           property: args.property,
           total_items: page.count,
-          offset: args.offset ?? 0,
-          items: page.items,
+          offset,
+          items,
+          ...(items.length < page.items.length ? { more: `${items.length} of the ${page.items.length} items asked for are given (they are large); go on with offset=${offset + items.length}.` } : {}),
           available_properties: Object.keys(record).filter((k) => !k.startsWith('@')),
         });
       }
@@ -60,16 +71,23 @@ export function registerGetRecord(server: McpServer) {
       const summary = summariseRecord(record);
       // The Linked Art records label persons "Person Identified by …"; the real names (all
       // spellings) are in the search index, so merge those in.
+      // What the search indices add to the record. Without them the record itself is still the answer.
       const index = INDEX_OF_KIND[parsed.kind];
-      const [indexNames, indexView] = await Promise.all([
-        index ? variantsFor(index, parsed.id) : Promise.resolve([] as string[]),
-        index && parsed.kind !== 'place' && parsed.kind !== 'thesaurus' ? indexSummary(index, parsed.id).catch(() => null) : Promise.resolve(null),
+      const notAdded: string[] = [];
+      const optional = <T>(what: string, load: Promise<T>, without: T): Promise<T> =>
+        load.catch((error: unknown) => {
+          notAdded.push(`${what} (${error instanceof Error ? error.message : String(error)})`);
+          return without;
+        });
+      const [indexNames, indexView, usage, place] = await Promise.all([
+        index ? optional('the names of the index', variantsFor(index, parsed.id), [] as string[]) : [],
+        index && parsed.kind !== 'place' && parsed.kind !== 'thesaurus' ? optional('the view of the search index', indexSummary(index, parsed.id), null) : null,
+        optional('the usage in the corpus', usageFor(parsed.kind, parsed.id), null),
+        parsed.kind === 'place' ? placeContext(parsed.id) : null,
       ]);
       const recordNames = summary.names.filter((n) => !/ Identified by |^(Person|GLOB|ORG|Polity|gzm|CU)_/.test(n));
       // The index gives the preferred label first (persons: their first recorded name).
       const names = [...new Set([...indexNames, ...recordNames])];
-      const usage = await usageFor(parsed.kind, parsed.id);
-      const place = parsed.kind === 'place' ? await placeContext(parsed.id) : null;
 
       return json({
         kind: parsed.kind,
@@ -79,11 +97,11 @@ export function registerGetRecord(server: McpServer) {
         ...(indexView ? { index_view: (({ label: _label, also_recorded_as: _names, ...view }) => view)(indexView) } : {}),
         ...(usage ? { corpus_usage: usage } : {}),
         ...(place ? { place_context: place } : {}),
-        links: {
-          object_card: parsed.kind === 'document' ? undefined : objectCardUrl(parsed.uri),
-          viewer: parsed.kind === 'document' ? viewerUrlForDocument(parsed.id) : undefined,
-          json_ld: parsed.uri,
-        },
+        ...(notAdded.length ? { not_added: notAdded.map((what) => `Could not be added to this answer: ${what}.`) } : {}),
+        // The page of the record on the portal, as every other tool gives it.
+        ...(hasRecordPage(parsed.kind) ? { object_card_url: recordPage(parsed.kind, parsed.id) } : {}),
+        ...(parsed.kind === 'document' ? { viewer_url: viewerUrlForDocument(parsed.id) } : {}),
+        json_ld: parsed.uri,
         tip: 'Follow linkedEntities with get_record; use property=<name> to see a property in full.',
         provenance: provenance([parsed.uri], parsed.kind === 'document' ? [CAVEATS.documents] : [CAVEATS.referenceData]),
       });
@@ -91,50 +109,48 @@ export function registerGetRecord(server: McpServer) {
   );
 }
 
-/** How often the corpus uses a record: the documents whose text is linked to it, and the records that name it. */
+/**
+ * How often the corpus uses a record: the documents whose text is linked to it (the number that
+ * search_documents finds for its id: usage.ts), and the records that name it.
+ */
 async function usageFor(kind: EntityKind, id: string): Promise<Record<string, unknown> | null> {
-  const linked = linkedQuery(kind, id);
-  if (!linked) return null;
+  const found = (await linkedDocuments([{ kind, id }])).get(`${kind}:${id}`);
+  if (!found) return null;
   if (kind === 'place') {
-    const [r] = await esMsearch([{ index: 'documents', body: countBody(linked) }]);
     const records = await referenceRecordsAt(id).catch(() => null);
     return {
-      documents_with_a_linked_mention: countOf(r),
+      documents_with_a_linked_mention: found.documents,
       ...(records ? { reference_records_linked_to_it_or_within_it: records } : {}),
+      what_is_counted: LINKED_DOCUMENTS.record,
       search_hint: `search_documents with entities=["${id}"]; persons there: analyze_persons or search_reference_data with place="${id}"`,
     };
   }
   if (kind === 'thesaurus') {
-    const family = await conceptsWithBelow([id]).catch(() => [id]);
     const responses = await esMsearch([
-      { index: 'documents', body: countBody(linked) },
-      { index: 'documents', body: countBody(anyToken(family.map(conceptToken))) },
-      { index: 'documents', body: countBody({ match_phrase: { documentTypeIdPaths: id } }) },
       { index: 'persons', body: countBody(conceptClause('personOccupation', id)) },
       { index: 'persons', body: countBody(conceptClause('personStatus', id)) },
       { index: 'persons', body: countBody(conceptClause('personIdentity', id)) },
       { index: 'places', body: countBody(conceptClause('placeClassification', id)) },
       { index: 'ships', body: countBody(conceptClause('shipClassification', id)) },
     ]);
-    const [itself, withBelow, doctype, occupation, status, identity, places, ships] = responses.map(countOf);
+    const [occupation, status, identity, places, ships] = responses.map(countOf);
     return {
-      documents_with_a_word_linked_to_it: itself,
-      documents_with_a_word_linked_to_it_or_a_concept_below_it: withBelow,
-      documents_of_this_type: doctype,
+      documents_with_a_linked_mention: found.documents,
+      linked_to_this_concept_itself: found.itself,
+      documents_of_this_type: found.ofThisType,
       persons_with_occupation: occupation,
       persons_with_status: status,
       persons_with_identity: identity,
       ...(places ? { places_of_this_type: places } : {}),
       ...(ships ? { ships_of_this_type: ships } : {}),
-      concepts_below_it: family.length - 1,
-      note: 'Counts include narrower concepts where the field is hierarchical. browse_concepts shows the paths to the concept and its narrower concepts.',
+      concepts_below_it: found.conceptsBelow,
+      what_is_counted: `${LINKED_DOCUMENTS.concept}. The counts of persons, places and ships include the concepts below it; an occupation is also a status in the person records. browse_concepts shows the paths to the concept and its narrower concepts.`,
       search_hint: `search_documents with entities=["${id}"] (with the concepts below it)`,
     };
   }
-  const [r] = await esMsearch([{ index: 'documents', body: countBody(linked) }]);
   return {
-    documents_with_a_linked_mention: countOf(r),
-    method: `documents whose text links a mention to this record${kind === 'group' || kind === 'polity' ? '; few mentions of organisations and polities are linked, so also search by name' : ''}`,
+    documents_with_a_linked_mention: found.documents,
+    what_is_counted: `${LINKED_DOCUMENTS.record}${kind === 'group' || kind === 'polity' ? '; few mentions of organisations and polities are linked, so also search by name' : ''}`,
     search_hint: `search_documents with entities=["${id}"]`,
   };
 }
@@ -160,6 +176,7 @@ async function inventorySummary(inventory: string) {
     metadata: info.metadata,
     archive_path: first?.archiveDescription,
     documents_total: docs.hits.total.value,
+    ...(docs.hits.total.value > docs.hits.hits.length ? { documents_note: `The first ${docs.hits.hits.length} documents by date are listed; search_documents with inventory="${inventory}" pages through all of them.` } : {}),
     documents: docs.hits.hits.map((h) => ({
       document_id: h._source.identifier,
       title: h._source.title,
@@ -169,10 +186,10 @@ async function inventorySummary(inventory: string) {
     })),
     provenance: provenance([manifestUri(inventory), `${config.searchBase}/${config.documentsIndex}/_search`], [CAVEATS.documents], [await indexVersion('documents')]),
     uri: uriFor('inventory', inventory),
+    viewer_url: viewerUrlForInventory(inventory),
   };
 }
 
-/** What the object index has of a record: its years, places and classifications, with labels. */
 /** Where a place sits among the others: coordinates, part of, contains, overlaps. */
 async function placeContext(id: string): Promise<Record<string, unknown> | null> {
   const graph = await placeGraph().catch(() => null);

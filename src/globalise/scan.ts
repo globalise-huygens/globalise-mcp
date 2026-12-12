@@ -3,7 +3,7 @@
 
 import { config } from '../config.ts';
 import { fetchJson, UpstreamError, withUpstreamSlot } from '../util/http.ts';
-import { iiifImageUrl, type ScanRef } from './ids.ts';
+import { iiifImageUrl, isGlobaliseUri, type ScanRef } from './ids.ts';
 import { labelOf } from './linkedart.ts';
 
 type Obj = Record<string, any>;
@@ -219,8 +219,6 @@ export async function scanAnnotations(scanId: string): Promise<{ annotations: Pa
   return { annotations: [...flatten(entities, 'entity'), ...flatten(events, 'event')], notRead };
 }
 
-const GLOBALISE_URI = /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//;
-
 // The records and concepts that an annotation is linked to. What it is classified as (the concept
 // of its type: Place, Date) is its type, not a link.
 function collectUris(node: unknown, out = new Set<string>(), depth = 0): string[] {
@@ -228,7 +226,7 @@ function collectUris(node: unknown, out = new Set<string>(), depth = 0): string[
   if (Array.isArray(node)) node.forEach((n) => collectUris(n, out, depth + 1));
   else {
     const id = (node as Obj).id;
-    if (typeof id === 'string' && GLOBALISE_URI.test(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
+    if (isGlobaliseUri(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
     for (const [key, value] of Object.entries(node as Obj)) if (key !== 'classified_as') collectUris(value, out, depth + 1);
   }
   return [...out];

@@ -8,34 +8,17 @@
 // dates, statuses and sources of a person or ship. Every id that a tool returns has one.
 
 import { config, type IndexKey } from '../config.ts';
-import { conceptLabels } from './concepts.ts';
+import { conceptLabels, conceptRecord, definitionFields } from './concepts.ts';
 import { esSearch, splitTitles } from './es.ts';
-import { esId, localId, objectCardUrl, parseId, uriFor, wayLeaves, wayLevels, type EntityKind } from './ids.ts';
+import { esId, localId, parseId, recordPage, wayLeaves, wayLevels, type EntityKind } from './ids.ts';
 import { labelsFor } from './lookup.ts';
 import { placeGraph, placeName } from './places.ts';
 import { displayName, INDEX_OF_KIND, recordKey, yearSpan } from './records.ts';
-
-/** The page of a record or concept on the portal: its object card. */
-export const recordPage = (kind: EntityKind, id: string): string => objectCardUrl(uriFor(kind, localId(id)));
 
 /** How to make the page of any record from its key, for the ids that come without a link. */
 export const RECORD_PAGES = `Every record and concept has a page on the portal (the definition of a concept; names, dates, types and sources of a person, place or ship): ${config.portalBase}/hdl:20.500.14722/<kind>:<id> (the address of the record, with the portal as host), with kind place, person, ship, group (an organisation), polity, thesaurus (a concept) or conversion, as in the tags of a text (person:Person_26312, thesaurus:<uuid>). Link the user to it when you name one.`;
 
 const NAMES: Partial<Record<EntityKind, string>> = { thesaurus: 'concept', group: 'organisation' };
-
-/**
- * The definition of a concept from its descriptions in the index: the text before the note on
- * where it is from, an English one first, with the reference it cites.
- */
-export function definitionOf(descriptions: unknown): { definition: string; source?: string } | null {
-  const texts = (Array.isArray(descriptions) ? descriptions : descriptions ? [descriptions] : []).map(String).filter((text) => text.trim());
-  const english = texts.find((text) => /\n(Source|Reference):|Paraphrased from|Cited from|\[Globalise translation\]/.test(text));
-  const text = english ?? texts[0];
-  if (!text) return null;
-  const [definition] = text.split(/\n\s*\n/);
-  const source = /\n(?:Reference|Referentie):\s*(.+)/.exec(text)?.[1]?.trim();
-  return { definition: definition.trim().length > 500 ? `${definition.trim().slice(0, 500)}…` : definition.trim(), ...(source ? { source } : {}) };
-}
 
 /** The view of a record in its object index: years, classifications and places, with labels. */
 export async function indexSummary(index: IndexKey, id: string): Promise<Record<string, unknown> | null> {
@@ -74,22 +57,25 @@ export interface RecordContext {
 
 async function describeConcepts(ids: string[]): Promise<RecordContext[]> {
   if (!ids.length) return [];
-  const data = await esSearch<Record<string, any>>('concepts', { size: ids.length, _source: ['label', 'title', 'description', 'conceptPath', 'conceptScheme'], query: { ids: { values: ids.map((id) => esId('thesaurus', id)) } } });
+  const data = await esSearch<Record<string, any>>('concepts', { size: ids.length, _source: ['label', 'title', 'conceptPath', 'conceptScheme'], query: { ids: { values: ids.map((id) => esId('thesaurus', id)) } } });
   const sources = new Map(data.hits.hits.map((hit) => [localId(hit._id), hit._source]));
   const broaderOf = (s: Record<string, any>) => [...new Set(((s.conceptPath ?? []) as string[]).map((way) => wayLevels(way).at(-2)).filter((x): x is string => !!x))];
-  const labels = await conceptLabels([...sources.values()].flatMap((s) => [...broaderOf(s), ...wayLeaves(s.conceptScheme)]));
-  return ids.flatMap((id) => {
+  // The definitions are in the records of the concepts, which say their language.
+  const [labels, records] = await Promise.all([
+    conceptLabels([...sources.values()].flatMap((s) => [...broaderOf(s), ...wayLeaves(s.conceptScheme)])),
+    Promise.all(ids.map((id) => conceptRecord(id).catch(() => null))),
+  ]);
+  return ids.flatMap((id, at) => {
     const s = sources.get(id);
     if (!s) return [];
     const label = displayName('concepts', s, id);
     const other = splitTitles(s.title).filter((name) => name !== label);
-    const definition = definitionOf(s.description);
     return [{
       record: esId('thesaurus', id),
       kind: 'concept',
       label,
       ...(other.length ? { other_labels: other.slice(0, 10) } : {}),
-      ...(definition ? { definition: definition.definition, ...(definition.source ? { definition_from: definition.source } : {}) } : { definition: null }),
+      ...definitionFields(records[at]),
       ...(broaderOf(s).length ? { broader: broaderOf(s).map((b) => `${labels.get(b) ?? b} (${b})`) } : {}),
       ...(wayLeaves(s.conceptScheme).length ? { vocabularies: wayLeaves(s.conceptScheme).map((v) => labels.get(v) ?? v) } : {}),
       object_card_url: recordPage('thesaurus', id),

@@ -82,8 +82,3 @@ export function splitTitles(titles: unknown): string[] {
   const list = Array.isArray(titles) ? titles : titles ? [titles] : [];
   return [...new Set(list.flatMap((title) => String(title).split('|')).map((title) => title.trim()).filter(Boolean))];
 }
-
-/** The concrete, dated index name behind an alias (e.g. annotated-documents.2026.11.05), for citations. */
-export function indexVersions(response: EsResponse): string[] {
-  return [...new Set(response.hits.hits.map((hit) => hit._index))];
-}

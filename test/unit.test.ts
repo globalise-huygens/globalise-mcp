@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { parseAnnotated, plainText, renderFragment, summariseEntities } from '../src/globalise/annotatedText.ts';
-import { documentContainsScan, documentScanIds, esId, localId, parseId, scanRef, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
+import { documentContainsScan, documentScanIds, esId, localId, parseId, recordPage, scanRef, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
 import { namePatternClause, periodClause, yearSpan } from '../src/globalise/records.ts';
 import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts';
 import { anyToken, compile, linkedQuery, lookupKey, nothingResolved, type Resolved } from '../src/globalise/compile.ts';
 import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, type Node } from '../src/globalise/query.ts';
 import { resembles, withNames } from '../src/globalise/lookup.ts';
-import { definitionOf, recordPage } from '../src/globalise/referenceContext.ts';
+import { definitionFields, readDefinitions } from '../src/globalise/concepts.ts';
 import { expandableWords, withVariants } from '../src/globalise/variants.ts';
 import { categoryToken, countParts, EVENT_TYPES, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
 import { encodeBody } from '../src/util/http.ts';
@@ -720,12 +720,31 @@ describe('search on globalise.nl', () => {
 });
 
 describe('reference data as context', () => {
-  it('reads the definition of a concept and its source from the descriptions of the index', () => {
-    const dutch = 'Persoon die het kopen en verkopen als beroep uitoefent.\n\nGeparafraseerd uit:\nBron: https://www.zotero.org/x\nReferentie: WNT.';
-    const english = 'Person who practices buying and selling as a profession, who trades.\n\nParaphrased from:\nSource: https://www.zotero.org/x\nReference: Vries, M. de. *WNT*.\n[Globalise translation]';
-    expect(definitionOf([dutch, english])).toEqual({ definition: 'Person who practices buying and selling as a profession, who trades.', source: 'Vries, M. de. *WNT*.' });
-    expect(definitionOf([dutch])).toEqual({ definition: 'Persoon die het kopen en verkopen als beroep uitoefent.', source: 'WNT.' });
-    expect(definitionOf([])).toBeNull();
+  it('reads the definitions of a concept from its record: the English ones, each with its source', () => {
+    const note = (from: string, source: string, reference: string, end: string) => `\n\n${from}:\n${source}: https://www.zotero.org/x\n${reference}: Vries, M. de. *WNT*.\nWNT: M034874\n${end}`;
+    const record = [
+      { '@language': 'en', '@value': `The official on board merchant ships [...].${note('Cited from', 'Source', 'Reference', '[Globalise translation]')}` },
+      { '@language': 'nl', '@value': `Persoon die het kopen en verkopen als beroep uitoefent.${note('Geparafraseerd uit', 'Bron', 'Referentie', 'Geclassificeerd op: definitie')}` },
+      { '@language': 'en', '@value': `Person who practices buying and selling as a profession, who trades.${note('Paraphrased from', 'Source', 'Reference', '[Globalise translation]')}` },
+      { '@language': 'en', '@value': 'Classified on: (Primary) source classification' },
+    ];
+    const read = readDefinitions(record);
+    expect(read).toEqual({
+      definitionLanguage: 'en',
+      definitions: [{ text: 'The official on board merchant ships [...].', source: 'Vries, M. de. *WNT*.' }, { text: 'Person who practices buying and selling as a profession, who trades.', source: 'Vries, M. de. *WNT*.' }],
+    });
+    // Every tool gives the first with its source, and says that there are more.
+    expect(definitionFields(read)).toEqual({
+      definition: 'The official on board merchant ships [...].',
+      definition_from: 'Vries, M. de. *WNT*.',
+      other_definitions: ['Person who practices buying and selling as a profession, who trades. (Vries, M. de. *WNT*.)'],
+      definitions_in_all: 2,
+    });
+    expect(readDefinitions([record[1]])).toMatchObject({ definitionLanguage: 'nl', definitions: [{ text: 'Persoon die het kopen en verkopen als beroep uitoefent.' }] });
+    expect(definitionFields(readDefinitions([record[1]]))).toMatchObject({ definition_language: 'nl' });
+    expect(readDefinitions([{ '@language': 'en', '@value': 'A double rupee from Surat\n[Globalise definition]' }]).definitions).toEqual([{ text: 'A double rupee from Surat', source: 'Globalise' }]);
+    expect(definitionFields(readDefinitions(undefined))).toEqual({ definition: null });
+    expect(definitionFields(null).definition_note).toMatch(/could not be read/);
   });
 
   it('gives the page of a record', () => {

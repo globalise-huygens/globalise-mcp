@@ -4,12 +4,12 @@ import { config } from '../config.ts';
 import { parseAnnotated, plainText, renderSegments, summariseEntities, type Counted, type TextFormat } from '../globalise/annotatedText.ts';
 import { DATE_BEGIN, DATE_END, languageName, settlementParts } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
-import { documentScanIds, localId, parseId, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
+import { documentScanIds, localId, parseId, recordPage, uriFor, viewerUrlForDocument, viewerUrlForScan } from '../globalise/ids.ts';
 import { placeGraph } from '../globalise/places.ts';
 import { labelsFor } from '../globalise/lookup.ts';
 import { locateInText, locateQuote, scanTranscription } from '../globalise/scan.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
-import { RECORD_PAGES, recordPage } from '../globalise/referenceContext.ts';
+import { RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { documentTranslations, TRANSLATION_NOTE, type PageTranslation } from '../globalise/translations.ts';
 import { CAVEATS, json, provenance, READ_ONLY, safe } from './common.ts';
 

@@ -2,8 +2,7 @@
 // and documents, SKOS for thesaurus concepts). Some records are several MB (a ship with all its
 // voyages), so the summary is an outline with counts, and single properties can be paged.
 
-import { config } from '../config.ts';
-import { viewerUrlForScan } from './ids.ts';
+import { isGlobaliseUri, viewerUrlForScan } from './ids.ts';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
@@ -53,7 +52,6 @@ export function timespanText(node: Json | undefined): string | null {
   return isObj(name) ? String(name.content) : null;
 }
 
-const isGlobaliseUri = (id: unknown): id is string => typeof id === 'string' && id.startsWith(config.dataBase);
 
 /** Records worth following: not vocabulary types, annotation pages or fragments. */
 const isEntityUri = (id: string): boolean =>
@@ -148,7 +146,7 @@ export interface RecordSummary {
   names: string[];
   classifications: string[];
   /** SKOS fields for thesaurus concepts. */
-  concept?: { prefLabels: string[]; altLabels: string[]; definition: string[]; broader: string[]; narrower: string[]; inScheme: string[]; matches: string[] };
+  concept?: { prefLabels: string[]; altLabels: string[]; definition: string[]; broader: string[]; narrower: string[]; narrowerTotal: number; inScheme: string[]; matches: string[] };
   /** Top-level properties with a count and the first few items, one line each. */
   properties: Record<string, { count: number; items: string[] }>;
   linkedEntities: LinkedEntity[];
@@ -194,7 +192,9 @@ export function summariseRecord(record: Obj, itemsPerProperty = 5): RecordSummar
             altLabels: literal(record.altLabel),
             definition: literal(record.definition),
             broader: conceptRefs('broader'),
-            narrower: conceptRefs('narrower'),
+            // A vocabulary root has hundreds: the first of them, with their number (browse_concepts pages through them).
+            narrower: conceptRefs('narrower').slice(0, 40),
+            narrowerTotal: asArray(record.narrower).length,
             inScheme: conceptRefs('inScheme'),
             matches: ['exactMatch', 'closeMatch', 'broadMatch', 'narrowMatch', 'relatedMatch'].flatMap((k) => asArray(record[k]).map((m) => `${k}: ${isObj(m) ? m.id : m}`)),
           },

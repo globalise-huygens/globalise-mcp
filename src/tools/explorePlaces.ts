@@ -4,7 +4,7 @@ import { config } from '../config.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
 import { countBody, countOf, esMsearch } from '../globalise/es.ts';
 import { referenceRecordsAt } from '../globalise/records.ts';
-import { objectCardUrl, uriFor } from '../globalise/ids.ts';
+import { recordPage, uriFor } from '../globalise/ids.ts';
 import {
   anyPlaceClause,
   broaderChains,
@@ -102,7 +102,7 @@ export function registerExplorePlaces(server: McpServer) {
           ...(resolved.alternatives.length ? { other_places_with_this_name: resolved.alternatives.map((n) => describe(n, labels)) } : {}),
           has_own_record: node.indexed,
           ...(node.indexed
-            ? { uri: uriFor('place', node.id), object_card_url: objectCardUrl(uriFor('place', node.id)) }
+            ? { uri: uriFor('place', node.id), object_card_url: recordPage('place', node.id) }
             : { note: 'Known only as a level in the hierarchy of other places (no record of its own in the place index, no coordinates, never linked in the text).' }),
         };
         if (records) out.reference_records_here = records;

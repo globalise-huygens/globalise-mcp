@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config, INDICES } from '../config.ts';
 import { conceptLabels, conceptRecord, resolveConceptInput, type ResolvedConcept } from '../globalise/concepts.ts';
 import { esSearch, type EsQuery } from '../globalise/es.ts';
-import { localId, objectCardUrl, uriFor, wayLeaves } from '../globalise/ids.ts';
+import { localId, recordPage, uriFor, wayLeaves } from '../globalise/ids.ts';
 import { placeGraph, placeName, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
 import { conceptClause, displayName, namePatternClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
 import { portalSearch } from '../globalise/portalSearch.ts';
@@ -321,7 +321,7 @@ async function samplePersons(hits: Array<{ _id: string; _source: Record<string, 
       name: displayName('persons', h._source, id),
       ...(years.from ? { years: years.from === years.to ? `${years.from}` : `${years.from}–${years.to}` } : {}),
       ...(occupations[i].length ? { occupations: occupations[i].map((c) => labels.get(c) ?? c) } : {}),
-      object_card_url: objectCardUrl(uriFor('person', id)),
+      object_card_url: recordPage('person', id),
     };
   });
 }

@@ -180,11 +180,12 @@ async function loadPlaceGraph(): Promise<PlaceGraph> {
   }
 
   // The ways of more than one level in the other indices: every start of a way is a value of `.tree`.
+  // Without these the graph would miss a part of its hierarchy for hours, without a word: then no graph.
   const others = await esSearchIndices([...OTHER_PLACE_INDICES], {
     size: 0,
     aggs: { ways: { terms: { field: 'place.tree', include: '.*[|].*', size: 20_000 } } },
-  }).catch(() => null);
-  const ways: string[] = (others?.aggregations?.ways?.buckets ?? []).map((b: { key: string }) => b.key);
+  });
+  const ways: string[] = (others.aggregations?.ways?.buckets ?? []).map((b: { key: string }) => b.key);
 
   // Levels without a record of their own: take their label from the linked-data record.
   const known = new Set(records.map((r) => r.id.toUpperCase()));
