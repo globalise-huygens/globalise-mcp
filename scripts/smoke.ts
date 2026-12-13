@@ -244,6 +244,9 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['search_reference_data', { query: 'Pieter Both', kinds: ['persons'], limit: 2 }, (r) => portalLink(r.search_on_globalise_nl?.persons, { tab: 'persons', text: 'Pieter Both' })],
   ['get_record', { id: 'CU_Uijt_1065' }, has('object_card_url', 'index_view')],
   ['map_documents', { query: 'slaven', year_from: 1700, year_to: 1710, max_places: 10 }, (r) => (r.places?.length === 10 && r.places[0].lat !== undefined && r.matching_documents >= r.documents_mentioning_a_mapped_place ? null : 'no places on the map')],
+  // By default the 100 places with most documents, and a word that a denser map can be asked for.
+  ['map_documents', { query: 'slaven', year_from: 1700, year_to: 1710 }, (r) =>
+    (r.places?.length === 100 && r.places_with_coordinates > 100 && /ask for a denser map/.test(r.more_places ?? '') ? null : `not 100 places with a note: ${r.places?.length} ${r.more_places}`)],
   ['corpus_statistics', {}, (r) => (r.corpus?.documents > 300_000 && r.reference_records?.persons > 0 && r.documents?.with_linked_place?.percent_of_documents > 90 && r.not_available_yet?.length ? null : `no figures: ${JSON.stringify(r.corpus)}`)],
   ['corpus_statistics', { estimate_mentions: true, sample_size: 50 }, has('mentions.linked_places.mentions_estimate', 'mentions.method')],
 ];

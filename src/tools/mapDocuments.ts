@@ -26,6 +26,9 @@ type Args = DocumentFilterArgs & { max_places?: number; points?: 'places_mention
 
 const FILTER_KEYS = Object.keys(documentFilterShape) as Array<keyof DocumentFilterArgs>;
 
+// A map answer is read by the model as well: 100 places are some 39,000 characters, 300 were 97,000.
+const DEFAULT_PLACES = 100;
+
 const rate = (count: number, corpus: number) => (corpus ? Math.round((count / corpus) * 10_000) / 10 : 0);
 
 export function registerMapDocuments(server: McpServer) {
@@ -34,10 +37,10 @@ export function registerMapDocuments(server: McpServer) {
     {
       title: 'Map the places mentioned in search results',
       description:
-        'Puts a search (same filters as search_documents, including region) on a map: for every linked place with coordinates, the number of matching documents that mention it, its corpus count and the rate per 1000, plus the region outline; or, with points="places_of_writing", the settlements the matching documents were sent from. In clients that support MCP Apps this opens an interactive globe/map (click a place to list its documents); otherwise use the returned coordinates to draw a map yourself. Use when the user asks where something happens, wants a map or globe, or to see the geography of a result set.',
+        'Puts a search (same filters as search_documents, including region) on a map: for every linked place with coordinates, the number of matching documents that mention it, its corpus count and the rate per 1000, plus the region outline; or, with points="places_of_writing", the settlements the matching documents were sent from. In clients that support MCP Apps this opens an interactive globe/map (click a place to list its documents); otherwise use the returned coordinates to draw a map yourself. The map has the 100 places with most matching documents unless max_places asks for more: when the answer has more_places, tell the user that a denser map can be asked for. Use when the user asks where something happens, wants a map or globe, or to see the geography of a result set.',
       inputSchema: {
         ...documentFilterShape,
-        max_places: z.number().int().min(10).max(1000).default(300).describe('Most-mentioned places to return.'),
+        max_places: z.number().int().min(10).max(1000).default(DEFAULT_PLACES).describe(`The places with most matching documents to put on the map (default ${DEFAULT_PLACES}, up to 1000). A search usually mentions many more places: the answer says how many, and that the user can ask for a denser map.`),
         points: z
           .enum(['places_mentioned', 'places_of_writing'])
           .default('places_mentioned')
@@ -72,7 +75,7 @@ export function registerMapDocuments(server: McpServer) {
         part_of: node.parents.map((p) => graph.nodes.get(p)?.label ?? p),
         ...(searched.has(node.id) ? { searched: true } : {}),
       });
-      const maxPlaces = args.max_places ?? 300;
+      const maxPlaces = args.max_places ?? DEFAULT_PLACES;
       const placed = rows.filter((r) => r.node.point);
       const unplaced = rows.filter((r) => !r.node.point);
       const filters = Object.fromEntries(FILTER_KEYS.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
@@ -84,6 +87,11 @@ export function registerMapDocuments(server: McpServer) {
         documents_mentioning_a_mapped_place: countOf(withPlace),
         places_on_map: Math.min(placed.length, maxPlaces),
         places_with_coordinates: placed.length,
+        ...(placed.length > maxPlaces
+          ? {
+              more_places: `The map has the ${maxPlaces} places with most matching documents, of the ${placed.length} places with coordinates that these documents mention. Tell the user that the map shows these ${maxPlaces}, and that they can ask for a denser map: max_places takes up to 1000${placed.length < 1000 ? ` (${placed.length} shows all of them)` : ''}.`,
+            }
+          : {}),
         places: placed.slice(0, maxPlaces).map(describe),
         places_without_coordinates: { total: unplaced.length, top: unplaced.slice(0, 15).map(describe) },
         region_outline: outline(graph, args.region),

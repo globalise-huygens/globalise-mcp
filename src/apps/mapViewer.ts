@@ -440,7 +440,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     }
     const off = data.matching_documents - data.documents_mentioning_a_mapped_place;
     if (off > 0) body.append(el('p', off + ' of ' + data.matching_documents + ' matching documents mention no linked place with coordinates; they are not on the map.', 'note'));
-    if (data.places_with_coordinates > data.places_on_map) body.append(el('p', 'Showing the ' + data.places_on_map + ' most mentioned of ' + data.places_with_coordinates + ' places (max_places).', 'note'));
+    if (data.places_with_coordinates > data.places_on_map) body.append(el('p', 'Showing the ' + data.places_on_map + ' most mentioned of ' + data.places_with_coordinates + ' places. Ask in the chat for a denser map to see more.', 'note'));
   }
 
   function centerOn(p) {
