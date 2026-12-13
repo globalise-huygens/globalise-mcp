@@ -304,10 +304,9 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   given by the VOC; most were inferred by the project and give only type, place and date.
 - Inferred titles, dates and places can be wrong. Research that counts documents per type, place or
   year should treat these fields critically.
-- Current index (this server): the index does not yet contain the final segmentation described on
-  the website. Titles like "[Unknown document, Bengal]" mean no match with an index entry. Dates can
-  be year-level approximations (e.g. 1764-01-01). The settlement field is empty for about a third of
-  the documents.
+- Current index (this server): titles like "[Unknown document, Bengal]" mean no match with an
+  index entry. Dates can be year-level approximations (e.g. 1764-01-01). The settlement field is
+  empty for about a third of the documents.
 - More: How the data was produced, section 3: ${page('production', '3-identifying-documents')}
 
 ## Entities and events
