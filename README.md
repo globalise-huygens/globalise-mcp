@@ -6,8 +6,9 @@ ChatGPT, Cursor, VS Code Copilot, …) do source-critical research in the
 annotations, their English machine translations, and the Globalise reference data (persons, places,
 ships, organisations, polities, thesaurus, conversions).
 
-Status: **prototype**. It runs against the work-in-progress indices at `search.globalise.nl` and the
-persistent data at `id.globalise.nl` (the old host `data.globalise.huygens.knaw.nl` is still accepted
+Status: **version 1.0.0**, the first public release, hosted at `https://mcp.globalise.nl/mcp`. It
+runs against the indices of the portal at `search.globalise.nl` (documents:
+`annotated-documents.2026.12.10`) and the persistent data at `id.globalise.nl` (the old host `data.globalise.huygens.knaw.nl` is still accepted
 in input).
 
 ## What it can do
