@@ -231,7 +231,7 @@ dependencies must be at least a week old (`minimumReleaseAge` in `pnpm-workspace
 pnpm install
 pnpm test            # unit tests: every field and parameter as a compiled query, the parser, the limits
 pnpm typecheck
-pnpm smoke           # 89 calls of every tool against the live services, each with a check; one record,
+pnpm smoke           # 90 calls of every tool against the live services, each with a check; one record,
                      # one number; one link of every kind opened; the size of the answers
 pnpm parity          # the search against the portal's own parser, compiler and manual (see above)
 pnpm inspect         # MCP Inspector UI
