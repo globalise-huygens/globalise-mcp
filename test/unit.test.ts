@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { VERSION } from '../src/config.ts';
+import { SERVER_VERSION } from '../src/server.ts';
 import { parseAnnotated, plainText, renderFragment, summariseEntities } from '../src/globalise/annotatedText.ts';
 import { documentContainsScan, documentScanIds, esId, localId, parseId, recordPage, scanRef, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
 import { namePatternClause, periodClause, yearSpan } from '../src/globalise/records.ts';
@@ -605,6 +608,15 @@ describe('mention counting', () => {
     expect(Object.fromEntries(tally.byTerm)).toEqual({ 'caneel*': 2, 'voor de kamer': 1, 'place:GLOB2_937': 1 });
     expect(tally.bySurface.get('caneel')).toBe(1);
     expect(tally.bySurface.get('caneelen')).toBe(1);
+  });
+});
+
+describe('the version', () => {
+  it('is the same in the server and in package.json', () => {
+    // config.VERSION is what serverInfo, /healthz and the User-Agent say: one number, in two files.
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+    expect(VERSION).toBe(version);
+    expect(SERVER_VERSION).toBe(version);
   });
 });
 
