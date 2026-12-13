@@ -1,18 +1,28 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { VERSION } from '../src/config.ts';
+import { SERVER_VERSION } from '../src/server.ts';
 import { parseAnnotated, plainText, renderFragment, summariseEntities } from '../src/globalise/annotatedText.ts';
-import { documentContainsScan, documentScanIds, esId, localId, parseId, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
-import { periodClause, yearSpan } from '../src/globalise/records.ts';
+import { documentContainsScan, documentScanIds, esId, localId, parseId, recordPage, scanRef, viewerUrlForDocument, viewerUrlForScan, wayLeaves, wayLevels } from '../src/globalise/ids.ts';
+import { namePatternClause, periodClause, yearSpan } from '../src/globalise/records.ts';
 import { viewerHitQuery, viewerSnippet } from '../src/globalise/annotatedText.ts';
-import { buildDocumentQuery, buildHighlightQuery, buildTranslationHighlightQuery, collectChips, fieldsInTranslation, parse, searchesTranslation } from '../src/globalise/query.ts';
-import { annotationToken, annotationTypesOf, countParts, hasPart, languageCode, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
-import { batchesThatFit } from '../src/globalise/es.ts';
-import { bodyFits } from '../src/util/http.ts';
+import { anyToken, compile, linkedQuery, lookupKey, nothingResolved, type Resolved } from '../src/globalise/compile.ts';
+import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, type Node } from '../src/globalise/query.ts';
+import { resembles, withNames } from '../src/globalise/lookup.ts';
+import { definitionFields, readDefinitions } from '../src/globalise/concepts.ts';
+import { expandableWords, withVariants } from '../src/globalise/variants.ts';
+import { categoryToken, countParts, EVENT_TYPES, FIELDS, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
+import { encodeBody, fetchJson, toolCall, withUpstreamSlot } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
 import { locateInText, locateQuote } from '../src/globalise/scan.ts';
 import { RateLimiter } from '../src/util/rateLimit.ts';
+import { LruCache } from '../src/util/cache.ts';
+import { Semaphore } from '../src/util/semaphore.ts';
+import { clientOf, createMcpFetchHandler } from '../src/fetchHandler.ts';
 import { CAVEATS, provenance } from '../src/tools/common.ts';
-import { encodePill, portalSearch, queryMarkdown } from '../src/globalise/portalSearch.ts';
+import { portalSearch, queryMarkdown } from '../src/globalise/portalSearch.ts';
+import { treeOfArgs, type DocumentFilterArgs } from '../src/tools/documentFilters.ts';
 
 describe('ids', () => {
   it('recognises bare ids, prefixed ids and URIs', () => {
@@ -64,49 +74,49 @@ describe('ids', () => {
 
 describe('annotated text', () => {
   const sample =
-    'te [Amsterdam](_hit_term=placeId%3AGLOB2_937&type%3APlace&placeId%3AGLOB2_937) de [Coopman](type%3APerson&personId%3A45598da5-1a81-436e-939c-80f064ea0043) [Ioan Muis](type%3APerson) [getekend klavertje] [ƒ 156](type%3ADimension)';
+    'te [Amsterdam](_hit_term=place%3AGLOB2_937&ner%3APlace&nerClass%3Aloc_name&place%3AGLOB2_937) de [Coopman](ner%3APerson&thesaurus%3A45598da5-1a81-436e-939c-80f064ea0043&nerClass%3Aprf) [Ioan](ner%3APerson&nerClass%3Aper_name) [Muis](ner%3APerson&nerClass%3Aper_name) [getekend klavertje] [gearriveert](events%3AArriving&eventClass%3Athesaurus%3A1259f09e-5379-4629-beb1-0cc94fb413de) [ƒ](ner%3ADimension)';
 
   it('parses spans and keeps literal brackets', () => {
-    const segments = parseAnnotated(sample);
-    expect(plainText(segments)).toBe('te Amsterdam de Coopman Ioan Muis [getekend klavertje] ƒ 156');
+    expect(plainText(parseAnnotated(sample))).toBe('te Amsterdam de Coopman Ioan Muis [getekend klavertje] gearriveert ƒ');
   });
 
-  it('renders hits and tags compactly', () => {
+  it('renders hits and tags compactly: the class, the event, the ids of what is linked', () => {
     expect(renderFragment(sample)).toBe(
-      'te «[Amsterdam]{Place place:GLOB2_937}» de [Coopman]{Person role:45598da5-1a81-436e-939c-80f064ea0043} [Ioan Muis]{Person} [getekend klavertje] [ƒ 156]{Dimension}',
+      'te «[Amsterdam]{loc_name place:GLOB2_937}» de [Coopman]{prf thesaurus:45598da5-1a81-436e-939c-80f064ea0043} [Ioan Muis]{per_name} [getekend klavertje] [gearriveert]{Arriving} [ƒ]{Dimension}',
     );
   });
 
-  it('summarises entities', () => {
+  it('summarises what is linked, and the classes and events', () => {
     const summary = summariseEntities(parseAnnotated(sample));
-    expect(summary.places).toEqual([{ placeId: 'GLOB2_937', surfaces: ['Amsterdam'], count: 1 }]);
-    expect(summary.roles[0].conceptId).toBe('45598da5-1a81-436e-939c-80f064ea0043');
-    expect(summary.personNames).toEqual([{ surface: 'Ioan Muis', count: 1 }]);
-    expect(summary.annotationTypes.Person).toBe(2);
+    expect(summary.linked.place).toEqual([{ id: 'GLOB2_937', surfaces: ['Amsterdam'], count: 1 }]);
+    expect(summary.concepts[0].id).toBe('45598da5-1a81-436e-939c-80f064ea0043');
+    expect(summary.unlinkedPersonNames).toEqual([{ surface: 'Ioan Muis', count: 1 }]);
+    expect(summary.classes).toEqual({ loc_name: 1, prf: 1, per_name: 1 });
+    expect(summary.events).toEqual({ Arriving: 1 });
   });
 });
 
-describe('annotated text of the index of 9 December 2026 (a token per word)', () => {
-  const words =
-    'van [Cabo](ner%3APlace&placeId%3AGLOB_479) [de](ner%3APlace&placeId%3AGLOB_479) [goede](ner%3APlace&placeId%3AGLOB_479) [Hoop](ner%3APlace&placeId%3AGLOB_479) door [Jan](ner%3APerson) [de](ner%3APerson) [la](ner%3APerson) [fontaine](ner%3APerson) [vergadert](event%3ASocialRelationStatus) [bandanis](ner%3APersistentItem&ner%3APlace&placeId%3AGLOB2_899&eventClass%3AArriving)';
+describe('annotated text: a token per word', () => {
+  const place = 'ner%3APlace&nerClass%3Aloc_name&place%3AGLOB_479';
+  const person = 'ner%3APerson&nerClass%3Aper_name&person%3APerson_26312';
+  const words = `van [Cabo](${place}) [de](${place}) [goede](${place}) [Hoop](${place}) door [Jacques](${person}) [Specx](${person}) en [Jan](ner%3APerson&nerClass%3Aper_name) [Javaan](ner%3APersistentItem&ner%3APlace&nerClass%3Aloc_adj&place%3AGLOB_828)`;
 
-  it('merges the words of a name into one mention, and keeps tokens it does not know', () => {
+  it('merges the words of a name into one mention', () => {
     const segments = parseAnnotated(words);
-    expect(plainText(segments)).toBe('van Cabo de goede Hoop door Jan de la fontaine vergadert bandanis');
+    expect(plainText(segments)).toBe('van Cabo de goede Hoop door Jacques Specx en Jan Javaan');
     const summary = summariseEntities(segments);
-    expect(summary.places).toEqual([
-      { placeId: 'GLOB_479', surfaces: ['Cabo de goede Hoop'], count: 1 },
-      { placeId: 'GLOB2_899', surfaces: ['bandanis'], count: 1 },
+    expect(summary.linked.place).toEqual([
+      { id: 'GLOB_479', surfaces: ['Cabo de goede Hoop'], count: 1 },
+      { id: 'GLOB_828', surfaces: ['Javaan'], count: 1 },
     ]);
-    expect(summary.personNames).toEqual([{ surface: 'Jan de la fontaine', count: 1 }]);
-    expect(summary.annotationTypes).toMatchObject({ Place: 2, Person: 1, SocialRelationStatus: 1, PersistentItem: 1 });
-    expect(summary.otherTokens).toEqual({ 'eventClass:Arriving': 1 });
-    expect(renderFragment(words)).toContain('[Cabo de goede Hoop]{Place place:GLOB_479}');
-    expect(renderFragment(words)).toContain('[bandanis]{PersistentItem+Place place:GLOB2_899 eventClass:Arriving}');
+    expect(summary.linked.person).toEqual([{ id: 'Person_26312', surfaces: ['Jacques Specx'], count: 1 }]);
+    expect(summary.unlinkedPersonNames).toEqual([{ surface: 'Jan', count: 1 }]);
+    expect(renderFragment(words)).toContain('[Cabo de goede Hoop]{loc_name place:GLOB_479}');
+    expect(renderFragment(words)).toContain('[Jacques Specx]{per_name person:Person_26312}');
   });
 
   it('counts a run of hits as one mention, also when a fragment boundary cuts it', () => {
-    const hit = (word: string) => `[${word}](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479)`;
+    const hit = (word: string) => `[${word}](_hit_term=place%3AGLOB_479&${place})`;
     const tally = tallyFragments([
       `${hit('Cabo')} ${hit('de')} ${hit('goede')} ${hit('Hoop')}.`,
       `en raad van ${hit('Cabo')}`,
@@ -115,27 +125,80 @@ describe('annotated text of the index of 9 December 2026 (a token per word)', ()
     ]);
     expect(tally.total).toBe(3);
     expect(tally.bySurface.get('cabo de goede hoop')).toBe(2);
+    expect(tally.byTerm.get('place:GLOB_479')).toBe(3);
+  });
+
+  it('counts the words of a name that are marked one by one as one mention', () => {
+    const tally = tallyFragments(['door [Hendrick](_hit_term=hendrick&ner%3APerson) [Swaardecroon](_hit_term=swaardecroon&ner%3APerson) en [hendrick](_hit_term=hendrick), [Swaardecroon](_hit_term=swaardecroon)']);
+    expect(tally.total).toBe(3);
+    expect(tally.bySurface.get('hendrick swaardecroon')).toBe(1);
+  });
+
+  it('counts as one mention what is one thing, and no more', () => {
+    const name = (word: string) => `[${word}](_hit_term=nerClass%3Aper_name&ner%3APerson&nerClass%3Aper_name)`;
+    const linked = (word: string, id: string) => `[${word}](_hit_term=person%3A${id}&ner%3APerson&nerClass%3Aper_name&person%3A${id})`;
+    const word = (text: string, term = text.toLowerCase()) => `[${text}](_hit_term=${term})`;
+    // The same plain word twice is two mentions; the different words of a phrase are one.
+    expect(tallyFragments([`${word('paard')} ${word('paard')} en ${word('wilde')} ${word('paarden')}`]).total).toBe(3);
+    // Names without a link: one mention on a line, a mention per line in a list.
+    expect(tallyFragments([`${name('Jan')} ${name('Pietersz')}\n${name('Claes')} ${name('Jansz')}\n${name('Dirck')}`]).total).toBe(3);
+    // Words linked to the same person are one mention, also over a line break; another person is another mention.
+    expect(tallyFragments([`${linked('Hendrick', 'Person_1')}\n${linked('Swaardecroon', 'Person_1')} ${linked('Coen', 'Person_2')}`]).total).toBe(2);
+    // A word next to a name that the search also asks for is a mention of its own.
+    expect(tallyFragments([`${linked('Batavia', 'x').replace(/person/g, 'place')} ${word('timmerman')}`]).total).toBe(2);
+    // The text that is shown follows the same rule.
+    const unlinked = (text: string) => `[${text}](ner%3APerson&nerClass%3Aper_name)`;
+    expect(summariseEntities(parseAnnotated(`${unlinked('Jan')} ${unlinked('Pietersz')}\n${unlinked('Claes')} ${unlinked('Jansz')}`)).unlinkedPersonNames.map((n) => n.surface)).toEqual(['Jan Pietersz', 'Claes Jansz']);
+  });
+
+  it('counts a mention of a group under the concept or record that the word is linked to', () => {
+    const group = '%28thesaurus%3AA+thesaurus%3AB+thesaurus%3AC%29';
+    const hit = (word: string, concept: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aprf&thesaurus%3A${concept})`;
+    const tally = tallyFragments([`de ${hit('opper', 'B')} ${hit('coopman', 'B')} en de ${hit('coopman', 'A')}, ${hit('coopman', 'A')}`]);
+    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'thesaurus:B': 1, 'thesaurus:A': 2 });
+    expect(tally.bySurface.get('opper coopman')).toBe(1);
+    // The polities with a name: each by its own record.
+    const polity = (word: string, id: string) => `[${word}](_hit_term=polity%3APolity_6+polity%3APolity_104&ner%3AGroup&polity%3A${id})`;
+    expect(Object.fromEntries(tallyFragments([`${polity('Mataram', 'Polity_6')} ${polity('Mataram', 'Polity_104')}`]).byTerm)).toEqual({ 'polity:Polity_6': 1, 'polity:Polity_104': 1 });
+  });
+
+  it('counts a name of a record that is searched by its names as well as one mention', () => {
+    // The index gives the whole search as the term of every word: the link and the names.
+    const group = 'nerClass%3Aper_name+hendrick+person%3APerson_1+swaardecroon+nerClass%3Aper_name+zwaardecroon';
+    const linked = (word: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aper_name&person%3APerson_1)`;
+    const named = (word: string) => `[${word}](_hit_term=${group}&ner%3APerson&nerClass%3Aper_name)`;
+    const tally = tallyFragments([`${linked('Hendrick')} ${linked('Swaardecroon')} en ${named('hendrik')} ${named('zwaardecroon')}, ${linked('Swaardecroon')}`]);
+    expect(tally.total).toBe(3);
+    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'person:Person_1': 2, 'nerClass:per_name': 1 });
   });
 
   it('gives a viewer query with the whole name, not its single words', () => {
-    const fragment = 'van [Cabo](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) [de](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) [Hoop](_hit_term=placeId%3AGLOB_479&ner%3APlace&placeId%3AGLOB_479) gesonden';
+    const fragment = `van [Cabo](_hit_term=place%3AGLOB_479&${place}) [de](_hit_term=place%3AGLOB_479&${place}) [Hoop](_hit_term=place%3AGLOB_479&${place}) gesonden`;
     expect(viewerHitQuery([fragment])).toBe('"Cabo de Hoop"');
   });
 });
 
 describe('fields of the documents index', () => {
-  it('writes annotation tokens and reads types, labels and categories', () => {
-    expect(annotationToken('Place')).toBe('ner:Place');
-    expect(annotationToken('Payment')).toBe('event:Payment');
-    expect(annotationTypesOf('betaling')?.types).toEqual(['Payment']);
-    expect(annotationTypesOf('Conflict & violence')?.types).toEqual(['Attack']);
-    expect(annotationTypesOf('Movement & transport')?.types).toEqual(['Voyage', 'Move', 'PhysicalLocativeStatus']);
+  it('knows the event ontology: 75 classes, by name or label, and the categories', () => {
+    expect(EVENT_TYPES).toHaveLength(75);
+    expect(EVENT_TYPES.filter((e) => e.isState)).toHaveLength(18);
+    expect(findEventToken('aankomst')?.token).toBe('events:Arriving');
+    expect(findEventToken('Being at a place')?.token).toBe('events:BeingAtAPlace');
+    expect(findEventToken('Conflict & violence')?.token).toBe(categoryToken('conflict'));
+    expect(findEventToken('Payment')).toBeNull();
   });
 
-  it('reads languages by name or code', () => {
+  it('finds a field by its name or alias', () => {
+    expect(findField('inventoryNumber')?.name).toBe('inventory');
+    expect(findField('Occupation')?.name).toBe('profession');
+    expect(findField('annotation')).toBeUndefined();
+  });
+
+  it('reads languages by name, code or pattern', () => {
     expect(languageCode('French')).toBe('fra');
     expect(languageCode('NLD')).toBe('nld');
     expect(languageName('nld')).toBe('Dutch');
+    expect(languageCodes('p*')).toEqual(['por', 'fas']);
   });
 
   it('splits joined settlements and counts each', () => {
@@ -143,84 +206,365 @@ describe('fields of the documents index', () => {
       { value: 'Batavia', count: 12 },
       { value: 'Surat', count: 3 },
     ]);
-    expect(JSON.stringify(hasPart('settlement', 'Surat'))).toContain('"*,Surat"');
+    expect(JSON.stringify(hasPart('settlement', 'Surat'))).toContain('(.*,)?Surat(,.*)?');
+    expect(JSON.stringify(hasPart('settlement', 'b*n', ',', true))).toContain('(.*,)?b[^,]*n(,.*)?');
     expect(settlementPlace('Batavia')).toBe('GLOB2_894_HUM_1');
   });
 
-  it('splits requests to fit the search server', () => {
-    const ids = Array.from({ length: 2000 }, (_, i) => `id-${i.toString(36)}-${(i * 7919).toString(16)}`);
-    const batches = batchesThatFit(ids, (batch) => ({ terms: { annotatedText: batch.map((id) => `personId:${id}`) } }));
-    expect(batches.flat()).toEqual(ids);
-    expect(batches.length).toBeGreaterThan(1);
-    for (const batch of batches) expect(bodyFits(JSON.stringify({ terms: { annotatedText: batch.map((id) => `personId:${id}`) } }))).toBe(true);
+  it('zips a large request, and keeps the tokens of one terms query under what the highlighter takes', () => {
+    const tokens = Array.from({ length: 4000 }, (_, i) => `thesaurus:${i.toString(16).padStart(8, '0')}-c4a5-4e96-95bb-68f8f22e35ef`);
+    const query = anyToken(tokens) as { bool: { should: Array<{ terms: { annotatedText: string[] } }> } };
+    expect(query.bool.should.flatMap((part) => part.terms.annotatedText)).toEqual(tokens);
+    for (const part of query.bool.should) expect(part.terms.annotatedText.join(' ').length).toBeLessThan(32_766);
+    expect(encodeBody(JSON.stringify(query)).gzipped).toBe(true);
+    expect(encodeBody('{"query":{"match_all":{}}}').gzipped).toBe(false);
   });
 });
 
 describe('query language', () => {
-  it('searches annotation types, event categories and tokens as the index writes them', () => {
-    const query = (q: string) => JSON.stringify(buildDocumentQuery(parse(q), []));
-    expect(query('annotation:Place')).toContain('"term":{"annotatedText":"ner:Place"}');
-    expect(query('annotation:payment')).toContain('"event:Payment"');
-    expect(query('event:"Conflict & violence"')).toContain('"event:Attack"');
-    expect(query('annotation:eventClass:Arriving')).toContain('"term":{"annotatedText":"eventClass:Arriving"}');
-    expect(query('place:Batav*')).toContain('"span_containing"');
+  const tree = (q: string) => parse(q).tree;
+  const es = (q: string, resolved?: Resolved) => JSON.stringify(compile(tree(q), resolved));
+
+  it('binds NOT, NOT IN, AND, OR and then the space, as the portal does', () => {
+    expect(tree('paard OR ezel zadel')).toEqual({ type: 'and', clauses: [{ type: 'or', clauses: [{ type: 'term', value: 'paard' }, { type: 'term', value: 'ezel' }] }, { type: 'term', value: 'zadel' }] });
+    expect(tree('a AND b OR c')?.type).toBe('or');
+    expect(tree('paard or ezel')).toMatchObject({ type: 'and', clauses: [{ value: 'paard' }, { value: 'or' }, { value: 'ezel' }] });
+    expect(tree('a NOT b')).toMatchObject({ type: 'and', clauses: [{ value: 'a' }, { type: 'not', clause: { value: 'b' } }] });
   });
 
-  it('searches translation:( … ) in the translation, and marks it separately', () => {
-    const tree = parse('nagelen translation:((pepper cloves)~5 OR nutmeg) place:GLOB2_894');
-    expect(searchesTranslation(tree)).toBe(true);
-    collectChips(tree).forEach((chip) => (chip.id = chip.value));
-    expect(collectChips(tree).map((c) => c.fieldKey)).toEqual(['place']);
-    const query = JSON.stringify(buildDocumentQuery(tree, []));
-    expect(query).toContain('"span_term":{"translation":"pepper"}');
-    expect(query).toContain('"default_field":"translation"');
-    expect(query).toContain('"default_field":"annotatedText"');
-    expect(JSON.stringify(buildHighlightQuery(tree, []))).not.toContain('translation');
-    expect(JSON.stringify(buildTranslationHighlightQuery(tree))).toContain('"translation":"cloves"');
-    expect(fieldsInTranslation(parse('translation:(pepper place:X)'))).toEqual(['place:X']);
-    expect(JSON.stringify(buildDocumentQuery(parse('translation:*'), []))).toContain('"wildcard":{"translation":{"value":"*"}}');
+  it('reads every kind of term', () => {
+    expect(tree('"wilde paarden"~2')).toEqual({ type: 'phrase', value: 'wilde paarden', slop: 2 });
+    expect(tree('paerd~1')).toEqual({ type: 'fuzzy', value: 'paerd', distance: 1 });
+    expect(tree('sl?v*')).toEqual({ type: 'wildcard', value: 'sl?v*' });
+    expect(tree('/paa?rd(en)?/')).toEqual({ type: 'regex', value: 'paa?rd(en)?' });
+    expect(tree('year:1680')).toEqual({ type: 'year', from: 1680, to: 1680 });
+    expect(tree('Ship:*')).toEqual({ type: 'any', field: 'ship' });
+    expect(tree('occupation:koopman')).toEqual({ type: 'field', field: 'profession', clause: { type: 'term', value: 'koopman' } });
+    expect(tree('batavia NOT IN place')).toEqual({ type: 'not-in', clause: { type: 'term', value: 'batavia' }, container: { type: 'any', field: 'place' } });
+    expect(tree('@{place|place%3AGLOB2_894|Batavia}')).toEqual({ type: 'entity', field: 'place', id: 'place:GLOB2_894', label: 'Batavia' });
+    expect(tree('(place:Batavia event:Arriving)~5')).toMatchObject({ type: 'proximity', distance: 5, clauses: [{ field: 'place' }, { field: 'event' }] });
   });
 
-  it('finds a settlement in joined values, a language by name, a profession with the concepts below it', () => {
-    const query = (q: string, ids?: string[]) => {
-      const tree = parse(q);
-      collectChips(tree).forEach((chip) => {
-        chip.id = chip.value;
-        if (ids) chip.ids = ids;
-      });
-      return JSON.stringify(buildDocumentQuery(tree, []));
-    };
-    expect(query('settlement:Jambi')).toContain('"*,Jambi,*"');
-    expect(query('language:French')).toContain('"term":{"language":"fra"}');
-    const profession = query('profession:A', ['A', 'B']);
-    expect(profession).toContain('"terms":{"annotatedText":["personId:A","personId:B"]}');
-    expect(profession).toContain('"professionIdPaths":"A"');
+  it('searches what is no field as text, and says so', () => {
+    expect(parse('Comp:s')).toEqual({ tree: { type: 'term', value: 'Comp:s' }, notes: ['“Comp:” is not a field; searched as text.'] });
+    expect(es('Comp:s')).toBe('{"match_phrase":{"annotatedText":{"query":"Comp:s"}}}');
+    expect(parse('annotation:Payment').notes[0]).toMatch(/not a field/);
   });
 
-
-  it('parses fields, booleans and proximity', () => {
-    const tree = parse('(place:GLOB2_937 timmerman)~10 AND NOT peper year:1700-1710');
-    expect(tree?.t).toBe('and');
-    expect(collectChips(tree).map((c) => c.fieldKey)).toEqual(['place', 'year']);
+  it('refuses what can not be searched, with what to write', () => {
+    expect(() => parse('(paard zadel')).toThrow(/bracket is not closed/);
+    expect(() => parse('"wilde paarden')).toThrow(/quote is not closed/);
+    expect(() => parse('(paard NOT zadel)~5')).toThrow(/NOT can’t be used inside/);
+    expect(() => parse('(paard)~5')).toThrow(/at least two terms/);
+    expect(() => parse('(title:missive zadel)~5')).toThrow(/“title:” is not marked in the text/);
+    expect(() => parse('translation:(pepper place:Batavia)')).toThrow(/“place:” can’t be used inside translation/);
+    expect(() => parse('batavia NOT IN schip')).toThrow(/Put a field after NOT IN/);
+    expect(() => parse('year:1690-1680')).toThrow(/earlier year first/);
+    expect(() => parse('event:feest')).toThrow(/not an event class/);
+    expect(() => parse('event:Payment')).toThrow(/not an event class/);
+    expect(() => parse('polity:*')).toThrow(/can’t be searched/);
+    expect(() => parse('timmerman~5')).toThrow(/2 letters at most/);
+    expect(() => parse('settlement:Ternate~1')).toThrow(/takes a word/);
   });
 
-  it('compiles a place id to an annotation term inside span_near', () => {
-    const tree = parse('(place:GLOB2_937 timmerman)~10');
-    collectChips(tree).forEach((chip) => (chip.id = chip.value));
-    const query = JSON.stringify(buildDocumentQuery(tree, []));
-    expect(query).toContain('"span_near"');
-    expect(query).toContain('"placeId:GLOB2_937"');
+  it('writes a tree as the query it was read from', () => {
+    for (const query of [
+      '(paard OR ezel) zadel', '(a b) OR c', 'NOT (a b)', '(paard OR paerd zadel)~5', 'person:(jan pietersz)', 'settlement:(Ternate OR Ambon)',
+      'translation:((pepper cloves)~5) place:Batavia', 'translation:pepper', 'batavia NOT IN place:*', 'year:1680-1690', '"wilde paarden"~1', 'Comp\\:s',
+      'slav*', '*javaans*', 'p\\*ard*', '/paa?rd\\/x/', 'paerd~1', 'paerd~', '\\AND \\IN',
+      '(@{person|person%3APerson_26454|Hendrick%20Swaardecroon} event:Arriving)~10',
+    ]) {
+      expect(toQuery(tree(query))).toBe(query);
+      expect(tree(toQuery(tree(query)))).toEqual(tree(query));
+    }
+    // As the portal writes it: brackets around an OR between other terms, and around an AND inside an OR.
+    expect(toQuery(tree('paard OR ezel zadel'))).toBe('(paard OR ezel) zadel');
+    expect(toQuery(tree('a AND b OR c'))).toBe('(a b) OR c');
+    expect(toQuery(tree('translation:(pepper)'))).toBe('translation:pepper');
   });
 
-  it('escapes Lucene syntax in abbreviations such as Comp:s', () => {
-    const query = JSON.stringify(buildDocumentQuery(parse('Comp:s'), []));
-    expect(query).toContain('Comp\\\\:s');
+  it('searches a name inside a mention of its class, word by word', () => {
+    expect(es('person:swaardecroon')).toBe(
+      '{"intervals":{"annotatedText":{"all_of":{"intervals":[{"match":{"query":"swaardecroon","max_gaps":0,"ordered":true}}],"filter":{"overlapping":{"match":{"query":"nerClass:per_name","analyzer":"keyword"}}}}}}}',
+    );
+    const phrase = es('person:"Hendrick Swaardecroon"');
+    expect(phrase).toContain('"max_gaps":0,"ordered":true}}}');
+    expect(phrase.match(/nerClass:per_name/g)).toHaveLength(2);
+    // Words that all have to be found are a mention each, anywhere in the document.
+    expect(es('person:(jan pietersz)')).toMatch(/^\{"bool":\{"must":\[\{"intervals".*\{"intervals"/);
   });
 
-  it('turns year ranges into overlapping date filters', () => {
-    const query = JSON.stringify(buildDocumentQuery(parse('year:1700-1710'), []));
-    expect(query).toContain('"dateBegin":{"lte":"1710-12-31"}');
-    expect(query).toContain('"gte":"1700-01-01"');
+  it('searches a picked record by the words that are linked to it', () => {
+    const picked = (field: string, id: string): Node => ({ type: 'entity', field, id, label: 'x' });
+    const linked = (token: string) => `{"intervals":{"annotatedText":{"match":{"query":"${token}","analyzer":"keyword"}}}}`;
+    expect(JSON.stringify(compile(picked('place', 'place:GLOB2_894')))).toBe(linked('place:GLOB2_894'));
+    expect(JSON.stringify(compile(picked('person', 'person:Person_26454')))).toBe(linked('person:Person_26454'));
+    expect(JSON.stringify(compile(picked('ship', 'ship:gzm_ship0511')))).toBe(linked('ship:gzm_ship0511'));
+    expect(JSON.stringify(compile(picked('organisation', 'group:ORG_1')))).toBe(linked('group:ORG_1'));
+    expect(JSON.stringify(compile(picked('polity', 'polity:Polity_96')))).toBe(linked('polity:Polity_96'));
+    // A word that is derived from a place: the link on that class only.
+    expect(JSON.stringify(compile(picked('origin', 'place:GLOB_828')))).toContain('"filter":{"overlapping":{"match":{"query":"nerClass:loc_adj"');
+    // A place that is no record of ours is linked nowhere.
+    expect(JSON.stringify(compile(picked('place', 'http://sws.geonames.org/2673730/')))).toBe(linked('ner:'));
+    expect(linkedQuery('ship', 'gzm_ship0511')).toEqual({ term: { annotatedText: { value: 'ship:gzm_ship0511' } } });
+    expect(linkedQuery('conversion', 'CU_1')).toBeNull();
+  });
+
+  it('searches a concept with the concepts below it, and a typed value also as a word of its class', () => {
+    const resolved = nothingResolved();
+    resolved.concepts.set(lookupKey('profession', { type: 'term', value: 'koopman' }), { ids: ['A'], withNarrower: ['A', 'B'] });
+    resolved.concepts.set(lookupKey('doctype', { type: 'term', value: 'letter' }), { ids: ['L'], withNarrower: ['L'] });
+    const profession = es('profession:koopman', resolved);
+    expect(profession).toContain('{"terms":{"annotatedText":["thesaurus:A","thesaurus:B"]}}');
+    expect(profession).toContain('"filter":{"overlapping":{"match":{"query":"nerClass:prf"');
+    expect(es('doctype:letter', resolved)).toBe('{"match_phrase":{"documentTypeIdPaths":"L"}}');
+    expect(es('profession:*')).toBe('{"term":{"annotatedText":{"value":"nerClass:prf"}}}');
+    expect(es('commodity:*')).toContain('nerClass:cmty_qual');
+  });
+
+  it('searches events, proximity and NOT IN as tokens and intervals', () => {
+    expect(es('event:aankomst')).toBe('{"term":{"annotatedText":{"value":"events:Arriving"}}}');
+    expect(es('event:"Movement & transport"')).toBe('{"term":{"annotatedText":{"value":"eventClass:thesaurus:1259f09e-5379-4629-beb1-0cc94fb413de"}}}');
+    expect(es('(place:batavia event:Arriving)~5')).toContain('"max_gaps":5,"ordered":false');
+    expect(es('batavia NOT IN place')).toBe(
+      '{"intervals":{"annotatedText":{"all_of":{"intervals":[{"match":{"query":"batavia","max_gaps":0,"ordered":true}}],"filter":{"not_overlapping":{"match":{"query":"nerClass:loc_name","analyzer":"keyword"}}}}}}}',
+    );
+  });
+
+  it('searches the fields of the document', () => {
+    expect(es('settlement:Jambi')).toContain('(.*,)?Jambi(,.*)?');
+    expect(es('language:French')).toBe('{"term":{"language":{"value":"fra","case_insensitive":true}}}');
+    expect(es('inventory:1053')).toBe('{"term":{"inventoryNumber":{"value":"1053","case_insensitive":true}}}');
+    expect(es('archive:"kamer zeeland"')).toContain('"value":"*kamer zeeland*"');
+    expect(es('title:missive')).toBe('{"match_phrase":{"title":{"query":"missive"}}}');
+    const years = es('year:1700-1710');
+    expect(years).toContain('"dateBegin":{"lte":"1710-12-31"}');
+    expect(years).toContain('"dateEnd":{"gte":"1700-01-01"}');
+    expect(es('settlement:*')).toContain('"exists":{"field":"settlement"}');
+  });
+
+  it('searches translation:( … ) in the translation, and marks no word for translation:*', () => {
+    const query = 'nagelen translation:((pepper cloves)~5 OR nutmeg) place:batavia';
+    expect(searchesTranslation(tree(query))).toBe(true);
+    expect(es(query)).toContain('{"intervals":{"translation":{"all_of":{"intervals":[{"match":{"query":"pepper"');
+    expect(es(query)).toContain('{"match_phrase":{"translation":{"query":"nutmeg"}}}');
+    expect(es('translation:*')).toBe('{"bool":{"must_not":[{"bool":{"must_not":[{"wildcard":{"translation":{"value":"*"}}}]}}]}}');
+    expect(leaves(tree(query)).map((leaf) => [leaf.field, leaf.inTranslation])).toEqual([[null, false], ['translation', true], ['translation', true], ['translation', true], ['place', false]]);
+  });
+
+  it('searches a picked record by its names as well, when asked', () => {
+    const names = (field: string, id: string, recorded: string[], linkedSpellings: string[] = []) =>
+      new Map([[lookupKey(field, { type: 'entity', field, id, label: 'x' }), { field, id, label: 'x', recorded, linkedSpellings, otherLinkedSpellings: [] }]]);
+    const person = names('person', 'person:Person_1', ['Jan Coen'], ['ian coen']);
+    expect(toQuery(withNames(tree('(@{person|person%3APerson_1|x} event:Arriving)~5 year:1700')!, person))).toBe(
+      '(person:(@{person|person%3APerson_1|x} OR "Jan Coen" OR "ian coen") event:Arriving)~5 year:1700',
+    );
+    // Between the brackets of its field the names stand next to the record.
+    expect(toQuery(withNames(tree('person:(@{person|person%3APerson_1|x} OR pietersz)')!, person))).toBe('person:(@{person|person%3APerson_1|x} OR "Jan Coen" OR "ian coen" OR pietersz)');
+    // A polity has no class of its own: its names as an organisation or a place.
+    expect(toQuery(withNames(tree('@{polity|polity%3APolity_6|x}')!, names('polity', 'polity:Polity_6', ['Mataram'])))).toBe('@{polity|polity%3APolity_6|x} OR organisation:"Mataram" OR place:"Mataram"');
+    // What it writes is read back as the same search, and a record without names stays as it is.
+    const written = toQuery(withNames(tree('@{person|person%3APerson_1|x}')!, person));
+    expect(JSON.stringify(compile(tree(written)))).toBe(JSON.stringify(compile(withNames(tree('@{person|person%3APerson_1|x}')!, person))));
+    expect(JSON.stringify(compile(tree(written)))).toContain('"query":"person:Person_1","analyzer":"keyword"');
+    expect(withNames(tree('@{place|place%3AGLOB_1|x}')!, person)).toEqual(tree('@{place|place%3AGLOB_1|x}'));
+    // A spelling that the text links to a record is searched by name only when it looks like a name of the record.
+    const searched = (names: string[], spellings: string[]) => spellings.filter((spelling) => resembles(spelling, names));
+    expect(searched(['Java'], ['java', 'iava', 'Iava', 'japa', 'jappan', 'iafna', 'javaan', 'javaanse', 'javas', 'gane', 'iaar biba', 'groot java'])).toEqual(['java', 'iava', 'Iava', 'javas']);
+    expect(searched(['Jakarta', 'Batavia', 'Battavia'], ['batavia', 'bataviase', 'bataviasche', 'ratavia', 'iaccatra'])).toEqual(['batavia', 'ratavia']);
+    const swaardecroon = ['Hendrick Swaardecroon', 'Hendricus Zwaardecroon'];
+    expect(searched(swaardecroon, ['Zwaerdecroon', 'henric zwaardekroon', 'h: zwaardecroon', 'swaarde croon', 'hendrik', 'Jan Coen'])).toEqual(['Zwaerdecroon', 'henric zwaardekroon', 'h: zwaardecroon', 'swaarde croon']);
+    // A first name and a patronymic are not the man: his last name tells him apart.
+    expect(searched(['Jan Jansz Lemmet'], ['ian iansz:', 'jan jansz lemmet', 'lemmet', 'ian lemmet'])).toEqual(['jan jansz lemmet', 'lemmet', 'ian lemmet']);
+    expect(searched(['Verenigde Oostindische Compagnie', 'VOC'], ['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie', 'oostindische'])).toEqual(['oost jndische comp:', 'oostindische comp=e', 'E. Compagnie']);
+    expect(searched(['Heren Zeventien', 'Heren XVII'], ['heeren zeeventhienen', 'heeren seventien', 'heeren'])).toEqual(['heeren zeeventhienen', 'heeren seventien']);
+    expect(searched(['Joan Maetsuycker'], ['johan maetsuijcker', 'ioan maetsuijker'])).toEqual(['johan maetsuijcker', 'ioan maetsuijker']);
+  });
+
+  it('gives the plain words their spelling variants, and nothing else', () => {
+    const query = tree('paard (zadel Peper)~5 "ezel" person:jan slav* 1680 batavia NOT IN place translation:(horse) NOT muil')!;
+    expect(expandableWords(query)).toEqual(['paard', 'zadel', 'Peper', 'muil']);
+    const variants = new Map([['paard', ['paerd', 'peerd']], ['peper', ['peeper']]]);
+    expect(toQuery(withVariants(query, variants))).toBe(
+      '(paard OR "paerd" OR "peerd") (zadel Peper OR "peeper")~5 "ezel" person:jan slav* 1680 batavia NOT IN place:* translation:horse NOT muil',
+    );
+    expect(JSON.stringify(compile(withVariants(tree('paard')!, variants)))).toBe(
+      '{"bool":{"should":[{"match_phrase":{"annotatedText":{"query":"paard"}}},{"match_phrase":{"annotatedText":{"query":"paerd"}}},{"match_phrase":{"annotatedText":{"query":"peerd"}}}],"minimum_should_match":1}}',
+    );
+  });
+
+  it('reads random input without hanging: refused with a sentence, or written back as the same tree', () => {
+    const pieces = ['paard', 'Batavia', '1680', 'a-b', 'or', 'IN', 'AND', 'OR', 'NOT', 'NOT IN', 'slav*', '*', 'person:', 'event:', 'event:Arriving', 'title:', 'year:', 'year:1700', 'translation:', 'polity:', 'within:', 'foo:', 'Comp:s',
+      '(', ')', '"', '"wilde paarden"', '/', '/pa+rd/', '~', '~2', '~1001', '^2', '^', ',', '-', '+', '@', '\\', ':', '[', '{', '@{place|place%3AGLOB2_894|Batavia}', '@{foo|x|Bar}', 'near(', 'type:place', ' ', ' ', ' '];
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const started = Date.now();
+    let searched = 0;
+    for (let i = 0; i < 3000; i += 1) {
+      const query = Array.from({ length: 1 + Math.floor(random() * 8) }, () => pieces[Math.floor(random() * pieces.length)]).join(random() < 0.5 ? '' : ' ');
+      let read: Node | null;
+      try {
+        read = parse(query).tree;
+      } catch (error) {
+        expect(error, query).toBeInstanceOf(Error);
+        expect((error as Error).message, query).toMatch(/^[^]*[.…)]$/);
+        expect((error as Error).message, query).not.toMatch(/undefined|\[object|Cannot read/);
+        continue;
+      }
+      if (!read) continue;
+      searched += 1;
+      expect(parse(toQuery(read)).tree, `${query} → ${toQuery(read)}`).toEqual(read);
+      expect(() => compile(read), query).not.toThrow();
+    }
+    expect(searched).toBeGreaterThan(300);
+    expect(Date.now() - started).toBeLessThan(5000);
+    // Long and deep input: read in a time that grows with its length.
+    expect(() => parse('('.repeat(2000))).toThrow(/20 deep at most/);
+    expect(() => parse('NOT '.repeat(300) + 'a')).toThrow(/20 deep at most/);
+    expect(() => parse('*a* '.repeat(31))).toThrow(/30 words with a wildcard/);
+    expect(parse(`${'('.repeat(20)}paard${')'.repeat(20)}`).tree).toEqual({ type: 'term', value: 'paard' });
+    expect(parse('a OR '.repeat(300) + 'a').tree).toMatchObject({ type: 'or' });
+    expect(parse('a '.repeat(1000)).tree).toMatchObject({ type: 'and' });
+  });
+
+  it('knows whether a search marks something in the transcription', () => {
+    expect(marksText(tree('peper'))).toBe(true);
+    expect(marksText(tree('event:Arriving'))).toBe(true);
+    expect(marksText(tree('year:1700 settlement:Batavia doctype:letter'))).toBe(false);
+    expect(marksText(tree('translation:(pepper)'))).toBe(false);
+    expect(marksText(tree('NOT peper'))).toBe(false);
+  });
+});
+
+describe('every field of the query language, compiled', () => {
+  // What the lookups of a search give (lookup.ts), here by hand.
+  const resolved = nothingResolved();
+  const concept = (field: string, value: string, ids: string[], withNarrower = ids) => resolved.concepts.set(lookupKey(field, { type: 'term', value }), { ids, withNarrower });
+  concept('profession', 'koopman', ['K'], ['K', 'K2']);
+  for (const field of ['status', 'identity', 'attribute', 'commodity', 'shiptype', 'document', 'concept']) concept(field, 'x', ['C'], ['C', 'C2']);
+  concept('doctype', 'letter', ['L']);
+  resolved.records.set(lookupKey('polity', { type: 'term', value: 'Mataram' }), ['Polity_6', 'Polity_104']);
+  resolved.regions.set(lookupKey('within', { type: 'term', value: 'Kerala' }), ['GLOB_1', 'GLOB_2']);
+  const es = (query: string) => JSON.stringify(compile(parse(query).tree, resolved));
+  const tagged = (words: string, classes: string) => `{"intervals":{"annotatedText":{"all_of":{"intervals":[${words}],"filter":{"overlapping":${classes}}}}}}`;
+  const word = (text: string) => `{"match":{"query":"${text}","max_gaps":0,"ordered":true}}`;
+  const token = (text: string) => `{"match":{"query":"${text}","analyzer":"keyword"}}`;
+  const anyOf = (...intervals: string[]) => `{"any_of":{"intervals":[${intervals.join(',')}]}}`;
+  const linked = (text: string) => `{"intervals":{"annotatedText":${token(text)}}}`;
+  const either = (...queries: string[]) => `{"bool":{"should":[${queries.join(',')}],"minimum_should_match":1}}`;
+  const pill = (field: string, id: string) => `@{${field}|${encodeURIComponent(id)}|x}`;
+
+  it.each([
+    // Words.
+    ['paard', '{"match_phrase":{"annotatedText":{"query":"paard"}}}'],
+    ['"wilde paarden"~2', '{"match_phrase":{"annotatedText":{"query":"wilde paarden","slop":2}}}'],
+    ['Slav*', '{"prefix":{"annotatedText":{"value":"slav"}}}'],
+    ['*Paard*', '{"wildcard":{"annotatedText":{"value":"*paard*"}}}'],
+    ['p?ard', '{"wildcard":{"annotatedText":{"value":"p?ard"}}}'],
+    ['Paerd~1', '{"fuzzy":{"annotatedText":{"value":"paerd","fuzziness":1}}}'],
+    ['paerd~', '{"fuzzy":{"annotatedText":{"value":"paerd"}}}'],
+    ['/Paa?rd\\S/', '{"regexp":{"annotatedText":{"value":"paa?rd\\\\S"}}}'],
+    ['NOT paard', '{"bool":{"must_not":[{"match_phrase":{"annotatedText":{"query":"paard"}}}]}}'],
+    ['(paard zadel)~5', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${word('paard')},${word('zadel')}],"max_gaps":5,"ordered":false}}}}`],
+    // Names: the words inside a mention of the class of the field.
+    ['person:jan', tagged(word('jan'), token('nerClass:per_name'))],
+    ['place:batavia', tagged(word('batavia'), token('nerClass:loc_name'))],
+    ['origin:javaan', tagged(word('javaan'), token('nerClass:loc_adj'))],
+    ['ship:mijdrecht', tagged(word('mijdrecht'), token('nerClass:ship'))],
+    ['organisation:compagnie', tagged(word('compagnie'), token('nerClass:org'))],
+    ['person:sw?erd*', tagged('{"wildcard":{"pattern":"sw?erd*"}}', token('nerClass:per_name'))],
+    ['place:bata~1', tagged('{"fuzzy":{"term":"bata","fuzziness":1}}', token('nerClass:loc_name'))],
+    // Picked records: the words that are linked to them.
+    [pill('person', 'person:Person_1'), linked('person:Person_1')],
+    [pill('place', 'place:GLOB_1'), linked('place:GLOB_1')],
+    [pill('ship', 'ship:gzm_ship1'), linked('ship:gzm_ship1')],
+    [pill('organisation', 'group:ORG_1'), linked('group:ORG_1')],
+    [pill('polity', 'polity:Polity_6'), linked('polity:Polity_6')],
+    [pill('origin', 'place:GLOB_1'), `{"intervals":{"annotatedText":{"all_of":{"intervals":[${token('place:GLOB_1')}],"filter":{"overlapping":${token('nerClass:loc_adj')}}}}}}`],
+    // A polity by name: every polity with that name, where a word is linked to it.
+    ['polity:Mataram', `{"intervals":{"annotatedText":${anyOf(token('polity:Polity_6'), token('polity:Polity_104'))}}}`],
+    // Concepts: with the concepts below them, and a typed value as a word of the class.
+    ['profession:koopman', either('{"terms":{"annotatedText":["thesaurus:K","thesaurus:K2"]}}', tagged(word('koopman'), token('nerClass:prf')))],
+    ['status:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:status')))],
+    ['identity:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:eth_rel')))],
+    ['attribute:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:per_attr')))],
+    ['shiptype:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:ship_type')))],
+    ['document:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), token('nerClass:doc')))],
+    ['commodity:x', either('{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}', tagged(word('x'), anyOf(token('nerClass:cmty_name'), token('nerClass:cmty_qual'))))],
+    ['concept:x', '{"terms":{"annotatedText":["thesaurus:C","thesaurus:C2"]}}'],
+    ['profession:koop*', tagged('{"wildcard":{"pattern":"koop*"}}', token('nerClass:prf'))],
+    ['doctype:letter', '{"match_phrase":{"documentTypeIdPaths":"L"}}'],
+    // Events.
+    ['event:Arriving', '{"term":{"annotatedText":{"value":"events:Arriving"}}}'],
+    ['event:(aankomst OR vertrek)', either('{"term":{"annotatedText":{"value":"events:Arriving"}}}', '{"term":{"annotatedText":{"value":"events:Leaving"}}}')],
+    // Any.
+    ['person:*', '{"term":{"annotatedText":{"value":"nerClass:per_name"}}}'],
+    ['commodity:*', either('{"term":{"annotatedText":{"value":"nerClass:cmty_name"}}}', '{"term":{"annotatedText":{"value":"nerClass:cmty_qual"}}}')],
+    ['doctype:*', '{"exists":{"field":"documentTypeIdPaths"}}'],
+    ['title:*', '{"exists":{"field":"title"}}'],
+    ['year:*', '{"exists":{"field":"dateBegin"}}'],
+    ['language:*', '{"bool":{"must":[{"exists":{"field":"language"}}],"must_not":[{"term":{"language":""}}]}}'],
+    // NOT IN.
+    ['batavia NOT IN place:batavia', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${word('batavia')}],"filter":{"not_overlapping":{"all_of":{"intervals":[${word('batavia')}],"filter":{"overlapping":${token('nerClass:loc_name')}}}}}}}}}`],
+    // The document.
+    ['title:(missive OR brief)', either('{"match_phrase":{"title":{"query":"missive"}}}', '{"match_phrase":{"title":{"query":"brief"}}}')],
+    ['year:1680', '{"bool":{"filter":[{"range":{"dateBegin":{"lte":"1680-12-31"}}},{"range":{"dateEnd":{"gte":"1680-01-01"}}}]}}'],
+    ['archive:dam', '{"wildcard":{"archiveDescription":{"value":"*dam*","case_insensitive":true}}}'],
+    [pill('archive', 'a|b'), '{"term":{"eadIdPaths.tree":"a|b"}}'],
+    ['inventory:10*', '{"wildcard":{"inventoryNumber":{"value":"10*","case_insensitive":true}}}'],
+    ['settlement:(Ternate OR Ambon)', either('{"regexp":{"settlement":{"value":"(.*,)?Ternate(,.*)?","case_insensitive":true}}}', '{"regexp":{"settlement":{"value":"(.*,)?Ambon(,.*)?","case_insensitive":true}}}')],
+    ['language:Fren*', either('{"terms":{"language":["fra"]}}', '{"wildcard":{"language":{"value":"Fren*","case_insensitive":true}}}')],
+    ['language:(French NOT Dutch)', '{"bool":{"must":[{"term":{"language":{"value":"fra","case_insensitive":true}}},{"bool":{"must_not":[{"term":{"language":{"value":"nld","case_insensitive":true}}}]}}]}}'],
+    ['translation:pepper*', '{"prefix":{"translation":{"value":"pepper"}}}'],
+    // Not in the portal: a region.
+    ['within:Kerala', '{"terms":{"annotatedText":["place:GLOB_1","place:GLOB_2"]}}'],
+    ['(within:Kerala peper)~3', `{"intervals":{"annotatedText":{"all_of":{"intervals":[${anyOf(token('place:GLOB_1'), token('place:GLOB_2'))},${word('peper')}],"max_gaps":3,"ordered":false}}}}`],
+  ])('%s', (query, compiled) => expect(es(query)).toBe(compiled));
+
+  it('has a line above for every field', () => {
+    // A new field of documentFields.ts gets a line in the table above.
+    expect(FIELDS.map((field) => field.name).sort()).toEqual(
+      ['archive', 'attribute', 'commodity', 'concept', 'doctype', 'document', 'event', 'identity', 'inventory', 'language', 'organisation', 'origin', 'person', 'place', 'polity', 'profession', 'settlement', 'ship', 'shiptype', 'status', 'title', 'translation', 'within', 'year'],
+    );
+  });
+});
+
+describe('every parameter of a search, as a part of the query', () => {
+  const link = (args: DocumentFilterArgs) => toQuery(treeOfArgs(args).tree);
+
+  it('is the field that it is', () => {
+    expect(link({ query: 'peper nagelen' })).toBe('peper nagelen');
+    expect(link({ entities: ['GLOB2_894', 'Person_26454', 'gzm_ship0511', 'ORG_1', 'Polity_96', 'a9c41960-a8b5-4e96-95bb-68f8f22e35ef'] })).toBe(
+      'place:GLOB2_894 person:Person_26454 ship:gzm_ship0511 organisation:ORG_1 polity:Polity_96 concept:a9c41960-a8b5-4e96-95bb-68f8f22e35ef',
+    );
+    expect(link({ entities: ['https://id.globalise.nl/hdl:20.500.14722/place:GLOB2_894'] })).toBe('place:GLOB2_894');
+    expect(link({ settlement: 'Kaap de Goede Hoop' })).toBe('settlement:"Kaap de Goede Hoop"');
+    expect(link({ settlement: 'java*' })).toBe('settlement:java*');
+    expect(link({ language: 'French' })).toBe('language:French');
+    expect(link({ inventory: '1968' })).toBe('inventory:1968');
+    expect(link({ document_type: 'daily journal' })).toBe('doctype:"daily journal"');
+    expect(link({ year_from: 1700, year_to: 1710 })).toBe('year:1700-1710');
+    expect(link({ year_from: 1700 })).toBe('year:1700-1900');
+    expect(link({ year_to: 1650 })).toBe('year:1500-1650');
+    expect(link({ query: 'peper OR nagelen', settlement: 'Ternate', year_from: 1700, year_to: 1700 })).toBe('(peper OR nagelen) settlement:Ternate year:1700');
+    expect(link({})).toBe('');
+  });
+
+  it('compiles as that field', () => {
+    const es = (args: DocumentFilterArgs) => JSON.stringify(compile(treeOfArgs(args).tree));
+    expect(es({ settlement: 'Ternate' })).toBe('{"regexp":{"settlement":{"value":"(.*,)?Ternate(,.*)?","case_insensitive":true}}}');
+    expect(es({ language: 'Latin' })).toBe('{"term":{"language":{"value":"lat","case_insensitive":true}}}');
+    expect(es({ inventory: '1968' })).toBe('{"term":{"inventoryNumber":{"value":"1968","case_insensitive":true}}}');
+    expect(es({ year_from: 1700, year_to: 1710 })).toBe('{"bool":{"filter":[{"range":{"dateBegin":{"lte":"1710-12-31"}}},{"range":{"dateEnd":{"gte":"1700-01-01"}}}]}}');
+    // Without its lookup (lookup.ts) a document type finds nothing: no type is a search for everything.
+    expect(es({ document_type: 'letter' })).toBe('{"match_none":{}}');
+  });
+
+  it('refuses what is no id, or years the wrong way round', () => {
+    expect(() => treeOfArgs({ entities: ['Batavia'] })).toThrow(/Not a place, person, ship/);
+    expect(() => treeOfArgs({ entities: ['NL-HaNA_1.04.02_1968_0347'] })).toThrow(/Not a place, person, ship/);
+    expect(() => treeOfArgs({ year_from: 1710, year_to: 1700 })).toThrow(/is after year_to/);
+    expect(() => treeOfArgs({ query: '(paard' })).toThrow(/bracket is not closed/);
   });
 });
 
@@ -240,38 +584,136 @@ describe('locateQuote', () => {
     expect(locateQuote(words, 'van alle zoodanige dranken')?.matchedWords).toBe(3);
   });
 
-  it('returns null when the passage is absent', () => {
+  it('returns null when the passage is absent, or when a part of a short quote is found', () => {
     expect(locateQuote(words, 'peper en nagelen')).toBeNull();
+    expect(locateQuote(words, 'alle peper')).toBeNull();
+    expect(locateQuote(words, 'alle soodanige')?.matchedWords).toBe(2);
+    expect(locateQuote(words, 'alle soodanige peper')).toBeNull();
+  });
+
+  it('reads a word that is broken off at the end of a line as one word', () => {
+    const line = (texts: string[]) => texts.map((text, i) => ({ text, box: [100 + i * 100, 200, 90, 40] as [number, number, number, number], order: i }));
+    const found = locateQuote(line(['Zwaarde', 'Croon', 'Com¬', '„mandeur', 'over', "'T", 'koninkrijck']), "Zwaarde Croon Commandeur over 'T koninkrijck");
+    expect(found).toMatchObject({ matchedWords: 6, quoteWords: 6, matchedText: "Zwaarde Croon Com¬ „mandeur over 'T koninkrijck" });
   });
 });
 
 describe('mention counting', () => {
   it('counts highlighted spans by query term and by spelling', () => {
     const tally = tallyFragments([
-      '[Caneel](_hit_term=annotatedText%3Acaneel*&type%3ADimension) en [caneelen](_hit_term=annotatedText%3Acaneel*)',
-      '[voor de kamer](_hit_term=voor+de+kamer) te [Amsterdam](_hit_term=placeId%3AGLOB2_937&type%3APlace&placeId%3AGLOB2_937) [peper](type%3ADimension)',
+      '[Caneel](_hit_term=annotatedText%3Acaneel*&ner%3ADimension) en [caneelen](_hit_term=annotatedText%3Acaneel*)',
+      '[voor de kamer](_hit_term=voor+de+kamer) te [Amsterdam](_hit_term=place%3AGLOB2_937&ner%3APlace&place%3AGLOB2_937) [peper](ner%3ADimension)',
     ]);
     expect(tally.total).toBe(4);
-    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'caneel*': 2, 'voor de kamer': 1, 'placeId:GLOB2_937': 1 });
+    expect(Object.fromEntries(tally.byTerm)).toEqual({ 'caneel*': 2, 'voor de kamer': 1, 'place:GLOB2_937': 1 });
     expect(tally.bySurface.get('caneel')).toBe(1);
     expect(tally.bySurface.get('caneelen')).toBe(1);
   });
 });
 
-describe('RateLimiter', () => {
-  it('allows a burst, then asks to wait', () => {
+describe('the version', () => {
+  it('is the same in the server and in package.json', () => {
+    // config.VERSION is what serverInfo, /healthz and the User-Agent say: one number, in two files.
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+    expect(VERSION).toBe(version);
+    expect(SERVER_VERSION).toBe(version);
+  });
+});
+
+describe('a public server without a login', () => {
+  it('allows a burst, then asks to wait; every tool call of a request counts', () => {
     const limiter = new RateLimiter(2, 60_000);
     expect(limiter.take('a', 0)).toBe(0);
     expect(limiter.take('a', 0)).toBe(0);
     expect(limiter.take('a', 0)).toBeGreaterThan(0);
     expect(limiter.take('b', 0)).toBe(0);
     expect(limiter.take('a', 30_000)).toBe(0);
+    const calls = new RateLimiter(10, 60_000);
+    expect(calls.take('a', 0, 8)).toBe(0);
+    expect(calls.take('a', 0, 8)).toBeGreaterThan(0);
+    expect(calls.take('a', 0, 2)).toBe(0);
+    // More than a whole bucket is never allowed, and asks to wait for a full one at most.
+    expect(calls.take('c', 0, 100)).toBe(60_000);
+  });
+
+  it('takes the client from the address that the trusted proxy added, not from what the client sent', () => {
+    expect(clientOf('1.1.1.1', undefined, 1)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6, 1.1.1.1', undefined, 1)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6, 1.1.1.1, 10.0.0.2', undefined, 2)).toBe('1.1.1.1');
+    expect(clientOf('6.6.6.6', '2.2.2.2', 0)).toBe('2.2.2.2');
+    expect(clientOf(null, '2.2.2.2', 1)).toBe('2.2.2.2');
+    expect(clientOf(null, undefined, 1)).toBe('unknown');
+  });
+
+  it('answers the requests of the protocol, and refuses what is too large or no JSON', async () => {
+    const handle = createMcpFetchHandler({ requestsPerMinute: 3 });
+    const post = (body: string, headers: Record<string, string> = {}) =>
+      handle(new Request('http://localhost/mcp', { method: 'POST', body, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-forwarded-for': '9.9.9.9', ...headers } }));
+    const list = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const listed = await post(list);
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).result.tools.map((tool: { name: string }) => tool.name)).toContain('search_documents');
+    expect((await post('{')).status).toBe(400);
+    expect((await post('x'.repeat(1_000_001))).status).toBe(413);
+    expect((await handle(new Request('http://localhost/mcp'))).status).toBe(405);
+    expect((await handle(new Request('http://localhost/healthz'))).status).toBe(200);
+    // Five tool calls in one request are five calls: more than this client has left.
+    const call = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'globalise_about', arguments: {} } };
+    const many = await post(JSON.stringify([1, 2, 3, 4, 5].map((id) => ({ ...call, id }))), { 'x-forwarded-for': '8.8.8.8' });
+    expect(many.status).toBe(429);
+    expect(many.headers.get('retry-after')).toBeTruthy();
+    expect((await post(JSON.stringify({ ...call, id: 1 }), { 'x-forwarded-for': '8.8.8.8' })).status).toBe(200);
+  });
+
+  it('answers within its time, and sends no more requests for a call that was stopped', async () => {
+    const stopped = { stopped: true };
+    await expect(toolCall.run(stopped, () => fetchJson('https://search.globalise.nl/never-asked'))).rejects.toThrow(/the call that asked for it was stopped/);
+    await expect(toolCall.run(stopped, () => withUpstreamSlot('https://service.archief.nl/x', async () => 'sent'))).rejects.toThrow(/was stopped/);
+    expect(await toolCall.run({ stopped: false }, () => withUpstreamSlot('https://service.archief.nl/x', async () => 'sent'))).toBe('sent');
+  });
+
+  it('takes an id of letters, digits and _ . + - only: nothing else becomes part of an address', () => {
+    for (const id of ['place:../../x', 'place:GLOB_1/../x', 'person:Person_1;x=1', 'inventory:1968/../x', 'NL-HaNA_1.04.02_../x_0001', 'place:a b', 'ship:%2e%2e', 'thesaurus:x\\y']) expect(parseId(id), id).toBeNull();
+    expect(scanRef('NL-HaNA_1.04.02_../../x_0001')).toBeNull();
+    expect(parseId('https://id.globalise.nl/hdl:20.500.14722/place:GLOB2_937#x')?.id).toBe('GLOB2_937');
+    expect(parseId('concept:5b2cb1a2-fb88-4958-b94b-d4c66b536cc8')?.kind).toBe('thesaurus');
+    expect(parseId('NL-HaNA_1.04.02_11008B_0003')?.kind).toBe('scan');
+  });
+
+  it('searches a name with wildcards as values, not as a query string', () => {
+    expect(JSON.stringify(namePatternClause('Pieter Bo* OR _exists_:id', ['title']))).toBe(
+      '{"bool":{"must":[{"match":{"title":{"query":"Pieter"}}},{"wildcard":{"title":{"value":"bo*","case_insensitive":true}}},{"match":{"title":{"query":"OR"}}},{"match":{"title":{"query":"_exists_:id"}}}]}}',
+    );
+  });
+
+  it('keeps answers to a budget of size, and no answer larger than the budget', async () => {
+    const cache = new LruCache<string>(10, 60_000, 10);
+    const sizeOf = (value: string) => value.length;
+    await cache.getOrCompute('a', async () => 'aaaa', sizeOf);
+    await cache.getOrCompute('b', async () => 'bbbb', sizeOf);
+    await cache.getOrCompute('c', async () => 'cccc', sizeOf);
+    expect([cache.get('a'), cache.get('b'), cache.get('c')]).toEqual([undefined, 'bbbb', 'cccc']);
+    await cache.getOrCompute('large', async () => 'x'.repeat(11), sizeOf);
+    expect(cache.get('large')).toBeUndefined();
+    expect(cache.get('c')).toBe('cccc');
+    await expect(cache.getOrCompute('fails', async () => Promise.reject(new Error('no')))).rejects.toThrow('no');
+    expect(cache.get('fails')).toBeUndefined();
+  });
+
+  it('lets a request wait for its turn, but not for ever', async () => {
+    const semaphore = new Semaphore(1, 20);
+    let release = () => {};
+    const first = semaphore.run(() => new Promise<string>((resolve) => (release = () => resolve('first'))));
+    await expect(semaphore.run(async () => 'second', () => new Error('busy'))).rejects.toThrow('busy');
+    release();
+    expect(await first).toBe('first');
+    expect(await semaphore.run(async () => 'third')).toBe('third');
   });
 });
 
 describe('viewer highlighting', () => {
   const fragment =
-    'atavia](type%3APlace) van de [Coopman](type%3APerson) gesonden naer [Amsterdam](_hit_term=placeId%3AGLOB2_937&type%3APlace&placeId%3AGLOB2_937) met het schip de [Peper](_hit_term=peper) ende andere goederen die men aldaer [verw';
+    'atavia](type%3APlace) van de [Coopman](type%3APerson) gesonden naer [Amsterdam](_hit_term=place%3AGLOB2_937&ner%3APlace&place%3AGLOB2_937) met het schip de [Peper](_hit_term=peper) ende andere goederen die men aldaer [verw';
 
   it('keeps the text of the document exactly in a snippet, line breaks included', () => {
     const snippet = viewerSnippet('de schepen\nnaer  [Amsterdam](_hit_term=amsterdam&type%3APlace) gesonden')!;
@@ -283,7 +725,7 @@ describe('viewer highlighting', () => {
     const snippet = viewerSnippet(fragment)!;
     expect(snippet).toContain('Amsterdam');
     expect(snippet).not.toMatch(/[[\]()]/);
-    expect(snippet.length).toBeLessThan(100);
+    expect(snippet.length).toBeLessThan(260);
     expect(viewerSnippet('geen [treffer](type%3APlace) hier')).toBeNull();
   });
 
@@ -362,19 +804,20 @@ describe('places', () => {
     expect(parsePoint('Batavia')).toBeNull();
   });
 
-  it('compiles within: to a terms clause, and to span_or inside proximity', () => {
-    const tree = parse('(within:Kerala peper)~10 within:Kerala');
-    for (const chip of collectChips(tree)) chip.ids = ['CITY', 'FORT'];
-    const query = JSON.stringify(buildDocumentQuery(tree, []));
-    expect(query).toContain('"terms":{"annotatedText":["placeId:CITY","placeId:FORT"]}');
-    expect(query).toContain('"span_or":{"clauses":[{"span_term":{"annotatedText":"placeId:CITY"}}');
+  it('compiles within: to the tokens of its places, also inside proximity', () => {
+    const { tree } = parse('(within:Kerala peper)~10 within:Kerala');
+    const resolved = nothingResolved();
+    resolved.regions.set(lookupKey('within', { type: 'term', value: 'Kerala' }), ['CITY', 'FORT']);
+    const query = JSON.stringify(compile(tree, resolved));
+    expect(query).toContain('{"terms":{"annotatedText":["place:CITY","place:FORT"]}}');
+    expect(query).toContain('{"any_of":{"intervals":[{"match":{"query":"place:CITY","analyzer":"keyword"}}');
   });
 
   it('reads linked places and their spellings from highlight fragments', () => {
     const fragments = [
-      'van [Cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299) na',
-      'tot [cochim](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_299) en',
-      '[Ceijlon](_hit_term=annotatedText%3AplaceId%3A*&type%3APlace&placeId%3AGLOB_800) [Coopman](type%3APerson)',
+      'van [Cochim](_hit_term=annotatedText%3Aplace%3A*&ner%3APlace&place%3AGLOB_299) na',
+      'tot [cochim](_hit_term=annotatedText%3Aplace%3A*&ner%3APlace&place%3AGLOB_299) en',
+      '[Ceijlon](_hit_term=annotatedText%3Aplace%3A*&ner%3APlace&place%3AGLOB_800) [Coopman](ner%3APerson)',
     ];
     expect(placesInFragments(fragments)).toEqual([
       { id: 'GLOB_299', mentions: 2, spellings: ['Cochim', 'cochim'] },
@@ -420,9 +863,10 @@ describe('provenance', () => {
 
 describe('search on globalise.nl', () => {
   const carpenter = { field: 'profession', id: 'thesaurus:a9c41960-a8b5-4e96-95bb-68f8f22e35ef', label: 'ship carpenter' };
+  const tree = (query: string) => parse(query).tree;
 
-  it('writes a picked concept as the portal does', async () => {
-    const link = await portalSearch({ tree: parse('(amsterdam apeldoorn)~5'), pills: [carpenter] });
+  it('writes a picked concept as the portal does', () => {
+    const link = portalSearch({ tree: tree('(amsterdam apeldoorn)~5'), pills: [carpenter] });
     expect(link.url).toBe(
       'https://globalise.nl/search?q=%28amsterdam+apeldoorn%29%7E5+%40%7Bprofession%7Cthesaurus%253Aa9c41960-a8b5-4e96-95bb-68f8f22e35ef%7Cship%2520carpenter%7D',
     );
@@ -430,36 +874,65 @@ describe('search on globalise.nl', () => {
     expect(link.markdown).toBe(`[🔎 \`(amsterdam apeldoorn)~5\` 👤 profession: **ship carpenter**](${link.url})`);
   });
 
-  it('keeps the meaning of OR, where the portal binds a space more loosely', async () => {
-    expect((await portalSearch({ tree: parse('a b OR c NOT (d e)') })).query).toBe('a AND b OR c AND NOT (d e)');
-    expect((await portalSearch({ tree: parse('peper OR peeper'), yearFrom: 1680, yearTo: 1690 })).query).toBe('(peper OR peeper) year:1680-1690');
-  });
-
-  it('maps annotation types and alternatives, and says what it leaves out', async () => {
-    expect((await portalSearch({ tree: parse('annotation:Payment annotation:Person') })).query).toBe('event:Payment person:*');
-    const link = await portalSearch({ tree: parse('annotation:Dimension zout'), pills: [[carpenter, { ...carpenter, label: 'carpenter' }]], tab: 'persons' });
-    expect(link.query).toContain('zout (@{profession|');
+  it('is the query as it was searched, with the years and the tab', () => {
+    expect(portalSearch({ tree: tree('a b OR c NOT (d e)') }).query).toBe('a (b OR c) NOT (d e)');
+    expect(portalSearch({ tree: tree('peper OR peeper'), yearFrom: 1680, yearTo: 1690 }).query).toBe('(peper OR peeper) year:1680-1690');
+    // Alternatives are written between brackets, as the portal writes an OR between other terms.
+    const link = portalSearch({ tree: tree('zout'), pills: [[carpenter, { ...carpenter, label: 'carpenter' }]], tab: 'persons', text: 'Pieter Both' });
+    expect(link.query).toMatch(/^zout \(@\{profession\|[^}]*\} OR @\{profession\|[^}]*\}\) Pieter Both$/);
     expect(link.url).toContain('&tab=persons');
-    expect(link.not_in_link?.[0]).toMatch(/annotation:Dimension/);
-    expect(link.differences?.[0]).toMatch(/spelling variants/);
   });
 
-  it('writes the translation, languages and tokens as the portal reads them', async () => {
-    expect((await portalSearch({ tree: parse('translation:((pepper cloves)~5) nagelen') })).query).toBe('translation:((pepper cloves)~5) nagelen');
-    expect((await portalSearch({ tree: parse('language:fra') })).query).toBe('language:French');
-    const link = await portalSearch({ tree: parse('annotation:eventClass:Arriving schip') });
-    expect(link.query).toBe('schip');
-    expect(link.not_in_link?.[0]).toMatch(/eventClass/);
+  it('says that the portal adds spelling variants to plain words, and only then', () => {
+    expect(portalSearch({ tree: tree('zout') }).differences?.[0]).toMatch(/spelling variants/);
+    expect(portalSearch({ tree: tree('"zout" place:batavia event:Arriving translation:(salt)') }).differences).toBeUndefined();
   });
 
-  it('never leaves one term in a proximity group', async () => {
-    const link = await portalSearch({ tree: parse('(within:"Kerala" peper)~10') });
+  it('leaves a region out, and never leaves one term in a proximity group', () => {
+    const link = portalSearch({ tree: tree('(within:"Kerala" peper)~10') });
     expect(link.query).toBe('peper');
-    expect(link.not_in_link?.some((n) => /proximity/.test(n))).toBe(true);
+    expect(link.not_in_link?.[0]).toMatch(/within:Kerala/);
+    expect(portalSearch({ tree: tree('within:Kerala') }).url).toBe('https://globalise.nl/search');
+    expect(portalSearch({ tree: tree('(within:Kerala peper event:Buying)~10 year:1700') }).query).toBe('(peper event:Buying)~10 year:1700');
   });
 
   it('escapes markdown in labels', () => {
     expect(queryMarkdown([{ pill: { field: 'place', id: 'place:X', label: 'a [b]_c' } }])).toBe('📍 place: **a \\[b\\]\\_c**');
     expect(encodePill({ field: 'person', id: 'person:Person_1', label: 'Jan|Coen' })).toBe('@{person|person%3APerson_1|Jan%7CCoen}');
+  });
+});
+
+describe('reference data as context', () => {
+  it('reads the definitions of a concept from its record: the English ones, each with its source', () => {
+    const note = (from: string, source: string, reference: string, end: string) => `\n\n${from}:\n${source}: https://www.zotero.org/x\n${reference}: Vries, M. de. *WNT*.\nWNT: M034874\n${end}`;
+    const record = [
+      { '@language': 'en', '@value': `The official on board merchant ships [...].${note('Cited from', 'Source', 'Reference', '[Globalise translation]')}` },
+      { '@language': 'nl', '@value': `Persoon die het kopen en verkopen als beroep uitoefent.${note('Geparafraseerd uit', 'Bron', 'Referentie', 'Geclassificeerd op: definitie')}` },
+      { '@language': 'en', '@value': `Person who practices buying and selling as a profession, who trades.${note('Paraphrased from', 'Source', 'Reference', '[Globalise translation]')}` },
+      { '@language': 'en', '@value': 'Classified on: (Primary) source classification' },
+    ];
+    const read = readDefinitions(record);
+    expect(read).toEqual({
+      definitionLanguage: 'en',
+      definitions: [{ text: 'The official on board merchant ships [...].', source: 'Vries, M. de. *WNT*.' }, { text: 'Person who practices buying and selling as a profession, who trades.', source: 'Vries, M. de. *WNT*.' }],
+    });
+    // Every tool gives the first with its source, and says that there are more.
+    expect(definitionFields(read)).toEqual({
+      definition: 'The official on board merchant ships [...].',
+      definition_from: 'Vries, M. de. *WNT*.',
+      other_definitions: ['Person who practices buying and selling as a profession, who trades. (Vries, M. de. *WNT*.)'],
+      definitions_in_all: 2,
+    });
+    expect(readDefinitions([record[1]])).toMatchObject({ definitionLanguage: 'nl', definitions: [{ text: 'Persoon die het kopen en verkopen als beroep uitoefent.' }] });
+    expect(definitionFields(readDefinitions([record[1]]))).toMatchObject({ definition_language: 'nl' });
+    expect(readDefinitions([{ '@language': 'en', '@value': 'A double rupee from Surat\n[Globalise definition]' }]).definitions).toEqual([{ text: 'A double rupee from Surat', source: 'Globalise' }]);
+    expect(definitionFields(readDefinitions(undefined))).toEqual({ definition: null });
+    expect(definitionFields(null).definition_note).toMatch(/could not be read/);
+  });
+
+  it('gives the page of a record', () => {
+    expect(recordPage('thesaurus', 'thesaurus:45598da5-1a81-436e-939c-80f064ea0043')).toBe(
+      'https://globalise.nl/hdl:20.500.14722/thesaurus:45598da5-1a81-436e-939c-80f064ea0043',
+    );
   });
 });

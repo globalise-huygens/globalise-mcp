@@ -3,10 +3,11 @@ import { z } from 'zod';
 import { config, INDICES } from '../config.ts';
 import { conceptLabels, conceptRecord, resolveConceptInput, type ResolvedConcept } from '../globalise/concepts.ts';
 import { esSearch, type EsQuery } from '../globalise/es.ts';
-import { localId, objectCardUrl, uriFor, wayLeaves } from '../globalise/ids.ts';
+import { localId, recordPage, wayLeaves } from '../globalise/ids.ts';
 import { placeGraph, placeName, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
-import { conceptClause, displayName, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
-import { portalSearch, type Pill } from '../globalise/portalSearch.ts';
+import { checkYears, conceptClause, displayName, namePatternClause, periodClause, placeClause, placeOrOverlapsClause, yearSpan } from '../globalise/records.ts';
+import { portalSearch } from '../globalise/portalSearch.ts';
+import type { Pill } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 const CONCEPT_DIMENSIONS = ['occupation', 'status', 'identity', 'relation'] as const;
@@ -21,6 +22,12 @@ const FIELD: Record<ConceptDimension, string> = {
   identity: 'personIdentity',
   relation: 'personRelation',
 };
+
+/**
+ * The field of the query language that the persons tab of the portal searches each of them with.
+ * It has none for a relation: concept: searches every concept field of a person, the relations too.
+ */
+const PORTAL_FIELD: Record<ConceptDimension, string> = { occupation: 'profession', status: 'status', identity: 'identity', relation: 'concept' };
 
 /** Decade of the first recorded date of a person (begin, else end). */
 const DECADE_SCRIPT = {
@@ -47,7 +54,7 @@ type Args = {
 
 const percent = (part: number, whole: number) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
 
-export const PERSONS_CAVEAT =
+const PERSONS_CAVEAT =
   'Person records are reference data, not a census: most (status "Contractant") are Company employees from muster-roll data, so counts show who the Company recorded and how it classified them. Dates are those on the record (birth, death, the start and end of a status such as a contract), not a lifespan; many records have only some of them. Places are places of birth, death, residence (often place of origin in Europe, linked to GeoNames) or service.';
 
 export function registerAnalyzePersons(server: McpServer) {
@@ -89,19 +96,27 @@ export function registerAnalyzePersons(server: McpServer) {
         const resolved = await Promise.all(inputs.map(resolveConceptInput));
         resolved.forEach((r, i) => resolutions.push(resolution(dim, inputs[i], r)));
         filter.push({ bool: { should: resolved.map((r) => conceptClause(FIELD[dim], r.id)), minimum_should_match: 1 } });
-        pills.push(resolved.map((r) => ({ field: dim === 'occupation' ? 'profession' : dim, id: `thesaurus:${r.id}`, label: r.label })));
+        pills.push(resolved.map((r) => ({ field: PORTAL_FIELD[dim], id: `thesaurus:${r.id}`, label: r.label })));
       }
       if (args.place?.length && graph) {
         const places = args.place.map((input) => resolvePlace(graph, input));
-        places.forEach((p, i) => resolutions.push({ field: 'place', input: args.place![i], resolved_to: placeName(graph, p.node.id), method: `${p.method}; persons linked to it or to a place within it` }));
-        filter.push({ bool: { should: places.map((p) => placeClause(p.node.id)), minimum_should_match: 1 } });
+        places.forEach((p, i) =>
+          resolutions.push({
+            field: 'place',
+            input: args.place![i],
+            resolved_to: placeName(graph, p.node.id),
+            method: `${p.method}; persons linked to it${p.node.overlaps.length ? `, to a record that overlaps it (${p.node.overlaps.map((id) => placeName(graph, id)).join(', ')})` : ''} or to a place within ${p.node.overlaps.length ? 'them' : 'it'}`,
+          }),
+        );
+        filter.push({ bool: { should: places.map((p) => placeOrOverlapsClause(p.node)), minimum_should_match: 1 } });
         pills.push(places.map((p) => ({ field: 'place', id: `place:${p.node.id}`, label: p.node.label ?? p.node.id })));
       }
+      checkYears(args.year_from, args.year_to);
       const period = periodClause(args.year_from, args.year_to);
       if (period) filter.push(period);
       if (args.name?.trim()) {
         const text = args.name.trim();
-        filter.push(/[*?]/.test(text) ? { query_string: { query: text, default_field: 'title', default_operator: 'AND' } } : { match: { title: { query: text, operator: 'and' } } });
+        filter.push(/[*?]/.test(text) ? namePatternClause(text, ['title']) : { match: { title: { query: text, operator: 'and' } } });
       }
 
       const groups = await groupsFor(groupBy, args.under, filter, resolutions, graph);
@@ -165,10 +180,10 @@ export function registerAnalyzePersons(server: McpServer) {
         persons_not_in_listed_groups: total - inAny,
         persons_without_any_value: total - withValue,
         ...(cross ? { cross_groups_from: cross.description } : {}),
-        ...(resolutions.length ? { resolved: resolutions } : {}),
+        ...(resolutions.length ? { query_interpretation: resolutions } : {}),
         search_on_globalise_nl: await portalSearch({
           pills: groups.under
-            ? [...pills, [{ field: groups.kind === 'place' ? 'place' : groupBy === 'occupation' ? 'profession' : groupBy, id: `${groups.kind === 'place' ? 'place' : 'thesaurus'}:${groups.under.id}`, label: groups.under.label }]]
+            ? [...pills, [{ field: groups.kind === 'place' ? 'place' : PORTAL_FIELD[groupBy as ConceptDimension], id: `${groups.kind === 'place' ? 'place' : 'thesaurus'}:${groups.under.id}`, label: groups.under.label }]]
             : pills,
           text: args.name?.trim() || undefined,
           yearFrom: args.year_from,
@@ -320,7 +335,7 @@ async function samplePersons(hits: Array<{ _id: string; _source: Record<string, 
       name: displayName('persons', h._source, id),
       ...(years.from ? { years: years.from === years.to ? `${years.from}` : `${years.from}–${years.to}` } : {}),
       ...(occupations[i].length ? { occupations: occupations[i].map((c) => labels.get(c) ?? c) } : {}),
-      object_card_url: objectCardUrl(uriFor('person', id)),
+      object_card_url: recordPage('person', id),
     };
   });
 }

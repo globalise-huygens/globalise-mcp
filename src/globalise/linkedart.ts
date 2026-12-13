@@ -2,8 +2,7 @@
 // and documents, SKOS for thesaurus concepts). Some records are several MB (a ship with all its
 // voyages), so the summary is an outline with counts, and single properties can be paged.
 
-import { config } from '../config.ts';
-import { viewerUrlForScan } from './ids.ts';
+import { isGlobaliseUri } from './ids.ts';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
@@ -24,9 +23,10 @@ export function labelOf(node: Json | undefined): string | null {
   if (!isObj(node)) return typeof node === 'string' ? node : null;
   const label = node._label;
   if (typeof label === 'string' && label) return label;
+  // A concept that is named has every label of it: the first, and how many more.
   if (Array.isArray(label)) {
     const strings = label.filter((l): l is string => typeof l === 'string' && !!l);
-    if (strings.length) return strings.join(' | ');
+    if (strings.length) return strings.length > 3 ? `${strings.slice(0, 3).join(' | ')} | … ${strings.length - 3} more labels` : strings.join(' | ');
   }
   const pref = literal(node.prefLabel);
   if (pref.length) return pref.join(' | ');
@@ -40,7 +40,7 @@ function typeOf(node: Obj): string {
   return asArray(node.type).filter((t): t is string => typeof t === 'string').join('/');
 }
 
-export function timespanText(node: Json | undefined): string | null {
+function timespanText(node: Json | undefined): string | null {
   if (!isObj(node)) return null;
   const begin = (node.begin_of_the_begin ?? node.end_of_the_begin) as string | undefined;
   const end = (node.end_of_the_end ?? node.begin_of_the_end ?? node['crm:P82b_end_of_the_end']) as string | undefined;
@@ -53,14 +53,13 @@ export function timespanText(node: Json | undefined): string | null {
   return isObj(name) ? String(name.content) : null;
 }
 
-const isGlobaliseUri = (id: unknown): id is string => typeof id === 'string' && id.startsWith(config.dataBase);
 
 /** Records worth following: not vocabulary types, annotation pages or fragments. */
 const isEntityUri = (id: string): boolean =>
   !id.includes('/annotations:') && !id.includes('/type:') && !id.includes('#') && !id.endsWith('.annotations');
 
 /** One line describing a node: Type "label" <id> (dates) [classifications]. */
-export function oneLine(node: Json): string {
+function oneLine(node: Json): string {
   if (!isObj(node)) return String(node);
   const parts: string[] = [];
   const type = typeOf(node);
@@ -114,7 +113,7 @@ export function linkedEntities(record: Obj, limit = 80): { items: LinkedEntity[]
 }
 
 /** Bibliographic sources cited anywhere in the record (Linked Art "referred_to_by" / SKOS "source"). */
-export function citedSources(record: Obj, limit = 30): string[] {
+function citedSources(record: Obj, limit = 30): string[] {
   const out = new Set<string>();
   const visit = (node: Json, depth: number) => {
     if (depth > 12 || out.size >= limit * 3) return;
@@ -133,12 +132,15 @@ export function citedSources(record: Obj, limit = 30): string[] {
   return [...out].slice(0, limit).map(describeScanSource);
 }
 
-/** Sources that are scan filenames (nl-hana_1.04.02_6616_0299.jpg) become scan ids with a viewer link. */
+/**
+ * A source that is the file name of a scan (nl-hana_1.04.02_6616_0299.jpg) as a scan id. Without a
+ * link to the viewer: the records of persons cite scans of the pay ledgers and other series of the
+ * archive, which Globalise does not have.
+ */
 function describeScanSource(source: string): string {
   const match = /^nl-hana_([\d.]+)_([^_]+)_(\d+)\.jpe?g$/i.exec(source.trim());
   if (!match) return source;
-  const scanId = `NL-HaNA_${match[1]}_${match[2]}_${match[3]}`;
-  return `scan ${scanId} (open with get_scan; viewer: ${viewerUrlForScan(scanId)})`;
+  return `scan NL-HaNA_${match[1]}_${match[2]}_${match[3]} of the Nationaal Archief (Globalise has the scans of the Overgekomen Brieven en Papieren only: get_scan answers when this one is among them)`;
 }
 
 export interface RecordSummary {
@@ -148,7 +150,7 @@ export interface RecordSummary {
   names: string[];
   classifications: string[];
   /** SKOS fields for thesaurus concepts. */
-  concept?: { prefLabels: string[]; altLabels: string[]; definition: string[]; broader: string[]; narrower: string[]; inScheme: string[]; matches: string[] };
+  concept?: { prefLabels: string[]; altLabels: string[]; definition: string[]; broader: string[]; narrower: string[]; narrowerTotal: number; inScheme: string[]; matches: string[] };
   /** Top-level properties with a count and the first few items, one line each. */
   properties: Record<string, { count: number; items: string[] }>;
   linkedEntities: LinkedEntity[];
@@ -194,7 +196,9 @@ export function summariseRecord(record: Obj, itemsPerProperty = 5): RecordSummar
             altLabels: literal(record.altLabel),
             definition: literal(record.definition),
             broader: conceptRefs('broader'),
-            narrower: conceptRefs('narrower'),
+            // A vocabulary root has hundreds: the first of them, with their number (browse_concepts pages through them).
+            narrower: conceptRefs('narrower').slice(0, 40),
+            narrowerTotal: asArray(record.narrower).length,
             inScheme: conceptRefs('inScheme'),
             matches: ['exactMatch', 'closeMatch', 'broadMatch', 'narrowMatch', 'relatedMatch'].flatMap((k) => asArray(record[k]).map((m) => `${k}: ${isObj(m) ? m.id : m}`)),
           },

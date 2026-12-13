@@ -4,9 +4,11 @@ import { z } from 'zod';
 import { scanViewerToolMeta } from '../apps/scanViewer.ts';
 import { pageTranslation, TRANSLATION_NOTE } from '../globalise/translations.ts';
 import { config } from '../config.ts';
+import { dateOf } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { documentContainsScan, documentScanIds, iiifImageUrl, parseId, scanRef, uriFor, viewerUrlForScan } from '../globalise/ids.ts';
 import { fetchImageBase64, locateQuote, scanAnnotations, scanImage, scanTranscription } from '../globalise/scan.ts';
+import { namedRecords, RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { CAVEATS, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = {
@@ -44,29 +46,38 @@ export function registerGetScan(server: McpServer) {
       const ref = parsed?.kind === 'scan' ? scanRef(parsed.id) : null;
       if (!ref) throw new Error(`Not a scan id: ${args.scan_id} (expected e.g. NL-HaNA_1.04.02_1968_0347). For a document id, use get_document to list its scans.`);
 
-      const [image, transcription, annotations, document] = await Promise.all([
+      const [image, transcription, { annotations, notRead }, document] = await Promise.all([
         scanImage(ref),
         scanTranscription(ref.scanId),
-        args.annotations === false ? Promise.resolve([]) : scanAnnotations(ref.scanId),
-        containingDocument(ref.scanId, ref.inventory),
-      ]);
+        args.annotations === false ? Promise.resolve({ annotations: [], notRead: [] }) : scanAnnotations(ref.scanId),
+        // The document is looked up in the index: without the index the page itself is still returned.
+        containingDocument(ref.scanId, ref.inventory).catch((error: unknown) => ({ failed: error instanceof Error ? error.message : String(error) })),
+      ]).then(([image, transcription, annotated, found]) => [image, transcription, annotated, found] as const);
+      const documentFailed = document && 'failed' in document ? document.failed : null;
+      const inDocument = document && !('failed' in document) ? document : null;
 
       const located = args.quote ? locateQuote(transcription.words, args.quote) : null;
       // The annotations whose place in the page's HTR text overlaps the located words.
       const inQuote = located?.htr ? annotations.filter((a) => a.id && a.htr && a.htr.start < located.htr!.end && located.htr!.start < a.htr.end) : [];
       const textMode = args.text ?? 'normalized';
       const width = args.image_width ?? 1200;
-      const cropUrl = located && image ? iiifImageUrl(image.service, { region: located.region, width: Math.min(width, 1600) }) : null;
+      // The image server does not enlarge: a crop is as wide as its region at most.
+      const regionWidth = located ? Number(located.region.split(',')[2]) : 0;
+      const cropUrl = located && image ? iiifImageUrl(image.service, { region: located.region, width: Math.max(1, Math.min(width, 1600, regionWidth || width)) }) : null;
 
-      const translation = args.translation === false || !document ? null : await pageTranslation(document.document_id, ref.scanId).then((t) => t ?? 'none' as const, (error: unknown) => ({ error: String(error instanceof Error ? error.message : error) }));
-      const scansInDocument = document ? documentScanIds(document.document_id) : [];
+      const translation = args.translation === false || !inDocument ? null : await pageTranslation(inDocument.document_id, ref.scanId).then((t) => t ?? 'none' as const, (error: unknown) => ({ error: String(error instanceof Error ? error.message : error) }));
+      const scansInDocument = inDocument ? documentScanIds(inDocument.document_id) : [];
       const position = scansInDocument.indexOf(ref.scanId);
+
+      // What the annotations are linked to, by name: the reference data behind the addresses.
+      const linked = await namedRecords(annotations.slice(0, 150).flatMap((a) => a.links)).catch(() => new Map<string, string>());
 
       const result = {
         scan_id: ref.scanId,
         uri: ref.canvasUri,
         inventory: ref.inventory,
-        document,
+        document: inDocument,
+        ...(documentFailed ? { document_note: `The document of this scan could not be looked up in the index (${documentFailed}), so its translation and the scans before and after it are not given.` } : !inDocument ? { document_note: 'No document of the index has this scan.' } : {}),
         navigation: {
           position_in_document: position >= 0 ? position + 1 : null,
           scans_in_document: scansInDocument.length || null,
@@ -84,18 +95,19 @@ export function registerGetScan(server: McpServer) {
                     found: true,
                     matched_words: located.matchedWords,
                     quote_words: located.quoteWords,
+                    ...(located.matchedWords < located.quoteWords ? { partly: `${located.matchedWords} of the ${located.quoteWords} words of the quote are in this passage: read transcribed_as to see whether it is the passage that is meant.` } : {}),
                     transcribed_as: located.matchedText,
                     iiif_region: located.region,
                     ...(inQuote.length
                       ? { annotations_in_passage: inQuote.slice(0, 10).map((a) => ({ text: a.quote, type: a.type, viewer_url: viewerUrlForScan(ref.scanId, a.id) })), note: 'Each viewer_url opens the scan with that mention in the passage highlighted.' }
                       : {}),
                   }
-                : { found: false, note: 'Passage not found on this page; it may be on a neighbouring scan (try get_document with locate_quote).' },
+                : { found: false, note: 'Passage not found on this page, in the Dutch transcription (a quote from the translation is not looked for); it may be on a neighbouring scan (try get_document with locate_quote), or be transcribed differently (compare with text_normalized).' },
             }
           : {}),
         ...(textMode === 'normalized' || textMode === 'both' ? { text_normalized: transcription.normalized } : {}),
         ...(translation === null
-          ? {}
+          ? args.translation === false ? {} : { translation: { available: null, note: 'The translation of a page is in the record of its document, and the document of this scan is not known here.' } }
           : {
               translation:
                 translation === 'none'
@@ -113,14 +125,15 @@ export function registerGetScan(server: McpServer) {
                 type: a.type,
                 text: a.quote ?? a.label,
                 classification: a.classification,
-                ...(a.links.length ? { links: a.links } : {}),
+                ...(a.links.length ? { linked_to: a.links.map((uri) => linked.get(uri) ?? uri) } : {}),
                 ...(a.id ? { viewer_url: viewerUrlForScan(ref.scanId, a.id) } : {}),
               })),
-              annotations_note: 'viewer_url of an annotation opens this scan in the Globalise viewer with that mention highlighted: the most precise link to a passage on a scan.',
-              ...(annotations.length > 150 ? { annotations_truncated: annotations.length } : {}),
+              annotations_note: `viewer_url of an annotation opens this scan in the Globalise viewer with that mention highlighted: the most precise link to a passage on a scan. linked_to = the records and concepts that the annotation is linked to, by label and key. ${RECORD_PAGES}`,
+              ...(notRead.length ? { annotations_not_read: `Could not be read, so they are missing above (not: there are none): ${notRead.join('; ')}.` } : {}),
+              ...(annotations.length > 150 ? { annotations_truncated: `The first 150 of ${annotations.length} annotations are given.` } : {}),
             }),
         provenance: provenance(
-          [ref.manifestUri, ...(document ? [document.uri] : []), `${config.dataBase}/annotations:transcriptions:${ref.scanId}`, `${config.dataBase}/annotations:entities:${ref.scanId}`, `${config.dataBase}/annotations:events:${ref.scanId}`],
+          [ref.manifestUri, ...(inDocument ? [inDocument.uri] : []), `${config.dataBase}/annotations:transcriptions:${ref.scanId}`, `${config.dataBase}/annotations:entities:${ref.scanId}`, `${config.dataBase}/annotations:events:${ref.scanId}`],
           [CAVEATS.htr, CAVEATS.annotations, 'The image is the authoritative source; the transcription is a machine reading of it, and the translation a machine translation of that reading.'],
         ),
       };
@@ -129,11 +142,15 @@ export function registerGetScan(server: McpServer) {
 
       const wantImage = args.image ?? 'none';
       if (wantImage !== 'none' && image) {
-        const url = wantImage === 'quote' ? cropUrl : iiifImageUrl(image.service, { width });
+        const url = wantImage === 'quote' ? cropUrl : iiifImageUrl(image.service, { width: image.width ? Math.min(width, image.width) : width });
         if (url) {
-          const fetched = await fetchImageBase64(url);
-          content.push({ type: 'image', data: fetched.data, mimeType: fetched.mimeType });
-          content.push({ type: 'text', text: `Image above: ${wantImage === 'quote' ? 'crop around the quoted passage' : 'full page'} of ${ref.scanId} (${url}).` });
+          // Without the image the page and its text are still the answer.
+          const fetched = await fetchImageBase64(url).catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+          if (typeof fetched === 'string') content.push({ type: 'text', text: `The image could not be fetched (${fetched}); the answer above stands. Its address: ${url}` });
+          else {
+            content.push({ type: 'image', data: fetched.data, mimeType: fetched.mimeType });
+            content.push({ type: 'text', text: `Image above: ${wantImage === 'quote' ? 'crop around the quoted passage' : 'full page'} of ${ref.scanId} (${url}).` });
+          }
         } else {
           content.push({ type: 'text', text: 'No crop available: the quote was not located on this page.' });
         }
@@ -143,15 +160,21 @@ export function registerGetScan(server: McpServer) {
   );
 }
 
+// The inventory with most documents has some 700.
+const MAX_DOCUMENTS_OF_INVENTORY = 5000;
+
 /** The document that contains a scan: documents are scan ranges within an inventory. */
 async function containingDocument(scanId: string, inventory: string) {
   const data = await esSearch<Record<string, any>>('documents', {
-    size: 1000,
+    size: MAX_DOCUMENTS_OF_INVENTORY,
+    track_total_hits: true,
     _source: ['identifier', 'title', 'dateBegin', 'dateEnd'],
     query: { term: { inventoryNumber: inventory } },
   });
   const hit = data.hits.hits.find((h) => documentContainsScan(String(h._source.identifier), scanId));
+  // Not found among a part of the documents is not "in no document".
+  if (!hit && data.hits.total.value > data.hits.hits.length) throw new Error(`inventory ${inventory} has ${data.hits.total.value} documents, more than are read to find the one of a scan (${MAX_DOCUMENTS_OF_INVENTORY})`);
   if (!hit) return null;
   const s = hit._source;
-  return { document_id: s.identifier, title: s.title, date: s.dateBegin === s.dateEnd ? s.dateBegin : `${s.dateBegin} / ${s.dateEnd}`, uri: uriFor('document', s.identifier) };
+  return { document_id: s.identifier, title: s.title, date: dateOf(s), uri: uriFor('document', s.identifier) };
 }

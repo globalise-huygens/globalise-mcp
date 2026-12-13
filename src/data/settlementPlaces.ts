@@ -4,8 +4,8 @@
 // <index>` writes there; copy it again after that has run for a new index.
 
 export const SETTLEMENT_PLACES = {
-  generated: '2026-12-09',
-  index: 'annotated-documents.2026.12.09',
+  generated: '2026-12-12',
+  index: 'annotated-documents.2026.12.10',
   settlements: {
     "Ambon": 'place:GLOB_129_HUM_1',
     "Arakan": 'place:GLOB2_938',

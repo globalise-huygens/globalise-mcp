@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mapViewerToolMeta } from '../apps/mapViewer.ts';
 import { config } from '../config.ts';
-import { countParts, settlementPlace } from '../globalise/documentFields.ts';
+import { countParts, SETTLEMENT_TABLE_INDEX, settlementPlace } from '../globalise/documentFields.ts';
 import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
 import {
   anyPlaceClause,
@@ -26,6 +26,9 @@ type Args = DocumentFilterArgs & { max_places?: number; points?: 'places_mention
 
 const FILTER_KEYS = Object.keys(documentFilterShape) as Array<keyof DocumentFilterArgs>;
 
+// A map answer is read by the model as well: 100 places are some 39,000 characters, 300 were 97,000.
+const DEFAULT_PLACES = 100;
+
 const rate = (count: number, corpus: number) => (corpus ? Math.round((count / corpus) * 10_000) / 10 : 0);
 
 export function registerMapDocuments(server: McpServer) {
@@ -34,10 +37,10 @@ export function registerMapDocuments(server: McpServer) {
     {
       title: 'Map the places mentioned in search results',
       description:
-        'Puts a search (same filters as search_documents, including region) on a map: for every linked place with coordinates, the number of matching documents that mention it, its corpus count and the rate per 1000, plus the region outline; or, with points="places_of_writing", the settlements the matching documents were sent from. In clients that support MCP Apps this opens an interactive globe/map (click a place to list its documents); otherwise use the returned coordinates to draw a map yourself. Use when the user asks where something happens, wants a map or globe, or to see the geography of a result set.',
+        'Puts a search (same filters as search_documents, including region) on a map: for every linked place with coordinates, the number of matching documents that mention it, its corpus count and the rate per 1000, plus the region outline; or, with points="places_of_writing", the settlements the matching documents were sent from. In clients that support MCP Apps this opens an interactive globe/map (click a place to list its documents); otherwise use the returned coordinates to draw a map yourself. The map has the 100 places with most matching documents unless max_places asks for more: when the answer has more_places, tell the user that a denser map can be asked for. Use when the user asks where something happens, wants a map or globe, or to see the geography of a result set.',
       inputSchema: {
         ...documentFilterShape,
-        max_places: z.number().int().min(10).max(1000).default(300).describe('Most-mentioned places to return.'),
+        max_places: z.number().int().min(10).max(1000).default(DEFAULT_PLACES).describe(`The places with most matching documents to put on the map (default ${DEFAULT_PLACES}, up to 1000). A search usually mentions many more places: the answer says how many, and that the user can ask for a denser map.`),
         points: z
           .enum(['places_mentioned', 'places_of_writing'])
           .default('places_mentioned')
@@ -60,7 +63,7 @@ export function registerMapDocuments(server: McpServer) {
       ]);
 
       const rows = [...counts.entries()].map(([id, documents]) => ({ node: graph.nodes.get(id)!, documents })).sort((a, b) => b.documents - a.documents);
-      const searched = new Set(built.chips.flatMap((c) => (c.fieldKey === 'within' ? (c.ids ?? []) : c.fieldKey === 'place' && c.id ? [c.id] : [])));
+      const searched = built.searchedPlaces;
       const describe = ({ node, documents }: { node: PlaceNode; documents: number }) => ({
         id: node.id,
         label: node.label,
@@ -72,7 +75,7 @@ export function registerMapDocuments(server: McpServer) {
         part_of: node.parents.map((p) => graph.nodes.get(p)?.label ?? p),
         ...(searched.has(node.id) ? { searched: true } : {}),
       });
-      const maxPlaces = args.max_places ?? 300;
+      const maxPlaces = args.max_places ?? DEFAULT_PLACES;
       const placed = rows.filter((r) => r.node.point);
       const unplaced = rows.filter((r) => !r.node.point);
       const filters = Object.fromEntries(FILTER_KEYS.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
@@ -84,12 +87,20 @@ export function registerMapDocuments(server: McpServer) {
         documents_mentioning_a_mapped_place: countOf(withPlace),
         places_on_map: Math.min(placed.length, maxPlaces),
         places_with_coordinates: placed.length,
+        ...(placed.length > maxPlaces
+          ? {
+              more_places: `The map has the ${maxPlaces} places with most matching documents, of the ${placed.length} places with coordinates that these documents mention. Tell the user that the map shows these ${maxPlaces}, and that they can ask for a denser map: max_places takes up to 1000${placed.length < 1000 ? ` (${placed.length} shows all of them)` : ''}.`,
+            }
+          : {}),
         places: placed.slice(0, maxPlaces).map(describe),
         places_without_coordinates: { total: unplaced.length, top: unplaced.slice(0, 15).map(describe) },
         region_outline: outline(graph, args.region),
         filters,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
+        ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+        ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+        ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         place_data_explanation: placeDataExplanation(true),
         how_to_read:
@@ -108,9 +119,15 @@ export function registerMapDocuments(server: McpServer) {
 async function placesOfWriting(args: Args) {
   const [built, graph] = await Promise.all([buildFromArgs(args), placeGraph()]);
   const settlementsOf = async (query: Record<string, unknown>) => {
-    const data = await esSearch('documents', { size: 0, track_total_hits: true, query, aggs: { s: { terms: { field: 'settlement', size: 2000 } } } });
+    const data = await esSearch('documents', {
+      size: 0,
+      track_total_hits: true,
+      query,
+      // A document without a place of writing has an empty settlement.
+      aggs: { s: { terms: { field: 'settlement', size: 2000 } }, known: { filter: { bool: { must: [{ exists: { field: 'settlement' } }], must_not: [{ term: { settlement: '' } }] } } } },
+    });
     const counted = countParts((data.aggregations?.s?.buckets ?? []).map((b: any) => ({ value: String(b.key), count: Number(b.doc_count) })));
-    return { total: data.hits.total.value, counted };
+    return { total: data.hits.total.value, known: Number(data.aggregations?.known?.doc_count ?? 0), counted };
   };
   const [result, corpus] = await Promise.all([settlementsOf(built.query), settlementsOf({ match_all: {} })]);
   const corpusCount = new Map(corpus.counted.map((c) => [c.value, c.count]));
@@ -136,7 +153,7 @@ async function placesOfWriting(args: Args) {
     points: 'places_of_writing',
     title: `${mapTitle(args)} · places of writing`,
     matching_documents: result.total,
-    documents_with_a_place_of_writing: result.counted.reduce((sum, c) => sum + c.count, 0),
+    documents_with_a_place_of_writing: result.known,
     places_on_map: placed.length,
     places: placed,
     places_without_coordinates: { total: rows.length - placed.length, top: rows.filter((r) => !('lat' in r)).slice(0, 15) },
@@ -144,8 +161,13 @@ async function placesOfWriting(args: Args) {
     filters,
     search_on_globalise_nl: built.portal,
     query_interpretation: built.resolutions,
+    ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+    ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+    ...(built.referenceData ? { reference_data: built.referenceData } : {}),
+    ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
+    place_data_explanation: placeDataExplanation(true),
     how_to_read:
-      'Each point is a settlement that matching documents were sent from (the settlement field, by name); documents = matching documents sent from it (a document from several settlements counts at each); per_1000_corpus_documents = documents / all documents sent from it × 1000. The point is the place record that the records of its documents name as where they were made. Documents without a place of writing are not on the map (about a third of the corpus).',
+      `Each point is a settlement that matching documents were sent from (the settlement field, by name); documents = matching documents sent from it (a document from several settlements counts at each, so the points add up to more than documents_with_a_place_of_writing); per_1000_corpus_documents = documents / all documents sent from it × 1000. The point is the place record that the records of its documents name as where they were made (a table read from those records for the index ${SETTLEMENT_TABLE_INDEX}${SETTLEMENT_TABLE_INDEX === config.documentsIndex ? '' : `; this server searches ${config.documentsIndex}, so a settlement that is new there has no point`}). Documents without a place of writing are not on the map (matching_documents − documents_with_a_place_of_writing).`,
     provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`, PLACE_SOURCE], [...built.caveats, CAVEATS.documents, CAVEATS.coverage], [graph.indexVersion, await indexVersion('documents')]),
   };
 }

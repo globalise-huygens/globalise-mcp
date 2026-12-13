@@ -2,8 +2,8 @@
 // diplomatic HTR text), and the entity/event annotations the NLP pipeline made on that page.
 
 import { config } from '../config.ts';
-import { fetchJson, withUpstreamSlot } from '../util/http.ts';
-import { iiifImageUrl, scanRef, viewerUrlForScan, type ScanRef } from './ids.ts';
+import { fetchJson, UpstreamError, withUpstreamSlot } from '../util/http.ts';
+import { iiifImageUrl, isGlobaliseUri, type ScanRef } from './ids.ts';
 import { labelOf } from './linkedart.ts';
 
 type Obj = Record<string, any>;
@@ -99,13 +99,13 @@ function boundingBox(svg: string): [number, number, number, number] | null {
   return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
 }
 
-export const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
+const normaliseWord = (w: string) => w.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '');
 
 /**
  * The best alignment of a quote's words with a run of words: greedy, allowing one skipped word on
  * either side per step, so it tolerates HTR noise. Null unless at least half of the quote matches.
  */
-export function alignWords(words: string[], quote: string): { start: number; end: number; score: number; quoteWords: number } | null {
+function alignWords(words: string[], quote: string): { start: number; end: number; score: number; quoteWords: number } | null {
   const target = quote.split(/\s+/).map(normaliseWord).filter(Boolean);
   if (!target.length || !words.length) return null;
   let best = { start: -1, end: -1, score: 0 };
@@ -124,7 +124,9 @@ export function alignWords(words: string[], quote: string): { start: number; end
     }
     if (score > best.score) best = { start, end: i - 1, score };
   }
-  if (best.start < 0 || best.score < Math.max(1, Math.ceil(target.length / 2))) return null;
+  // A quote of up to three words is found as a whole; of a longer one seven words in ten (HTR noise).
+  const needed = target.length <= 3 ? target.length : Math.ceil(target.length * 0.7);
+  if (best.start < 0 || best.score < needed) return null;
   return { ...best, quoteWords: target.length };
 }
 
@@ -137,9 +139,15 @@ export function locateQuote(
   quote: string,
   padding = 60,
 ): { region: string; matchedWords: number; quoteWords: number; matchedText: string; htr?: { start: number; end: number } } | null {
-  const best = alignWords(words.map((w) => normaliseWord(w.text)), quote);
+  // A word that is broken off at the end of a line ("Com¬" / "„mandeur") is one word of a quote.
+  const units: Word[][] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const brokenOff = /[¬=-]$/.test(words[i].text.trim()) && words[i + 1] !== undefined;
+    units.push(brokenOff ? [words[i], words[(i += 1)]] : [words[i]]);
+  }
+  const best = alignWords(units.map((unit) => normaliseWord(unit.map((w) => w.text).join(''))), quote);
   if (!best) return null;
-  const span = words.slice(best.start, best.end + 1);
+  const span = units.slice(best.start, best.end + 1).flat();
   const x0 = Math.min(...span.map((w) => w.box[0])) - padding;
   const y0 = Math.min(...span.map((w) => w.box[1])) - padding;
   const x1 = Math.max(...span.map((w) => w.box[0] + w.box[2])) + padding;
@@ -182,10 +190,15 @@ export interface PageAnnotation {
   htr: { start: number; end: number } | null;
 }
 
-/** Entity and event annotations on one scan, flattened. */
-export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]> {
+/** Entity and event annotations on one scan, flattened; `notRead` names a kind that could not be read (not: has none). */
+export async function scanAnnotations(scanId: string): Promise<{ annotations: PageAnnotation[]; notRead: string[] }> {
+  const notRead: string[] = [];
   const load = (kind: 'entities' | 'events') =>
-    fetchJson<Obj>(`${config.dataBase}/annotations:${kind}:${scanId}`).catch(() => ({ items: [] }) as Obj);
+    fetchJson<Obj>(`${config.dataBase}/annotations:${kind}:${scanId}`).catch((error: unknown) => {
+      // A scan without annotations of a kind has no page of them: that is none, not a failure.
+      if (!(error instanceof UpstreamError && error.status === 404)) notRead.push(`${kind} (${error instanceof Error ? error.message : String(error)})`);
+      return { items: [] } as Obj;
+    });
   const [entities, events] = await Promise.all([load('entities'), load('events')]);
   const flatten = (page: Obj, kind: PageAnnotation['kind']): PageAnnotation[] =>
     asArray<Obj>(page.items).map((anno) => {
@@ -209,32 +222,29 @@ export async function scanAnnotations(scanId: string): Promise<PageAnnotation[]>
         htr,
       };
     });
-  return [...flatten(entities, 'entity'), ...flatten(events, 'event')];
+  return { annotations: [...flatten(entities, 'entity'), ...flatten(events, 'event')], notRead };
 }
 
-const GLOBALISE_URI = /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//;
-
+// The records and concepts that an annotation is linked to. What it is classified as (the concept
+// of its type: Place, Date) is its type, not a link.
 function collectUris(node: unknown, out = new Set<string>(), depth = 0): string[] {
   if (depth > 8 || !node || typeof node !== 'object') return [...out];
   if (Array.isArray(node)) node.forEach((n) => collectUris(n, out, depth + 1));
   else {
     const id = (node as Obj).id;
-    if (typeof id === 'string' && GLOBALISE_URI.test(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
-    Object.values(node as Obj).forEach((v) => collectUris(v, out, depth + 1));
+    if (isGlobaliseUri(id) && !id.includes('/annotations:') && !id.includes('/type:')) out.add(id);
+    for (const [key, value] of Object.entries(node as Obj)) if (key !== 'classified_as') collectUris(value, out, depth + 1);
   }
   return [...out];
 }
 
-export function scanLinks(scanId: string) {
-  const ref = scanRef(scanId);
-  return ref ? { ref, viewer: viewerUrlForScan(scanId) } : null;
-}
-
 /** Downloads a (scaled) scan image for multimodal models. */
 export function fetchImageBase64(url: string): Promise<{ data: string; mimeType: string; bytes: number }> {
-  return withUpstreamSlot(async () => {
-    const response = await fetch(url, { headers: { 'User-Agent': config.userAgent }, signal: AbortSignal.timeout(config.requestTimeoutMs) });
-    if (!response.ok) throw new Error(`Image request failed: ${response.status} ${url}`);
+  return withUpstreamSlot(url, async () => {
+    const response = await fetch(url, { headers: { 'User-Agent': config.userAgent }, signal: AbortSignal.timeout(config.requestTimeoutMs) }).catch((error: unknown) => {
+      throw new UpstreamError(`Could not reach the image server ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`, 0, url);
+    });
+    if (!response.ok) throw new UpstreamError(`The image server answered ${response.status} for ${url}`, response.status, url);
     const buffer = Buffer.from(await response.arrayBuffer());
     return { data: buffer.toString('base64'), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/jpeg', bytes: buffer.length };
   });

@@ -1,15 +1,18 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config, INDICES, type IndexKey } from '../config.ts';
-import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
-import { annotationToken } from '../globalise/documentFields.ts';
-import { localId, objectCardUrl, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';
+import { esSearch, type EsQuery } from '../globalise/es.ts';
+import { linkOf, parseWords } from '../globalise/annotatedText.ts';
+import { compile } from '../globalise/compile.ts';
+import { localId, recordPage, uriFor, wayLeaves, wayLevels, type EntityKind } from '../globalise/ids.ts';
 import { labelsFor } from '../globalise/lookup.ts';
-import { conceptLabels, resolveConceptInput } from '../globalise/concepts.ts';
-import { allNames, conceptClause, periodClause, placeClause, yearSpan } from '../globalise/records.ts';
+import { conceptLabels, conceptRecord, definitionFields, resolveConceptInput } from '../globalise/concepts.ts';
+import { allNames, checkYears, conceptClause, namePatternClause, periodClause, placeOrOverlapsClause, yearSpan } from '../globalise/records.ts';
+import { linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { placeDataExplanation } from './placeExplanation.ts';
 import { containedPlaces, normaliseName, placeGraph, placeName, placesMatching, resolvePlace, type PlaceGraph } from '../globalise/places.ts';
-import { portalSearch, PORTAL_TABS, type Pill } from '../globalise/portalSearch.ts';
+import { portalSearch, PORTAL_TABS } from '../globalise/portalSearch.ts';
+import type { Pill } from '../globalise/query.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 
 const KINDS = {
@@ -30,7 +33,8 @@ const CLASSIFICATION_FIELDS: Record<KindKey, string[]> = {
   places: ['placeClassification'],
   ships: ['shipClassification'],
   organisations: ['organizationClassification'],
-  polities: ['polityType', 'polityPolityClassification', 'polityDynastyClassification'],
+  // As the concept: field of the portal searches the polities tab.
+  polities: ['polityType', 'polityDynastyClassification'],
   concepts: ['conceptPath'],
   conversions: ['conversionUnit', 'conversionCommodity'],
 };
@@ -53,7 +57,7 @@ type Args = {
 };
 
 function nameQuery(text: string): EsQuery {
-  if (/[*?]/.test(text)) return { query_string: { query: text, fields: ['title', 'label'], default_operator: 'AND' } };
+  if (/[*?]/.test(text)) return namePatternClause(text, ['title', 'label']);
   return {
     bool: {
       should: [
@@ -67,26 +71,25 @@ function nameQuery(text: string): EsQuery {
   };
 }
 
-/** Which place ids is a spelling actually tagged with in the corpus? Place titles are often period spellings. */
+/** Which places is a spelling actually linked to in the corpus? Place titles are often period spellings. */
 async function attestedPlaceIds(text: string): Promise<Map<string, { surface: string; seen: number }>> {
   const pattern = `${text.toLowerCase().replace(/[*?\\]/g, '')}*`;
   if (pattern.length < 4) return new Map();
   const data = await esSearch('documents', {
     size: 25,
     _source: false,
-    query: { span_containing: { big: { span_multi: { match: { wildcard: { annotatedText: { value: pattern } } } } }, little: { span_term: { annotatedText: annotationToken('Place') } } } },
+    // The words that fit, inside a tagged place name.
+    query: compile({ type: 'field', field: 'place', clause: { type: 'wildcard', value: pattern } }),
     highlight: { fields: { annotatedText: { type: 'annotated', number_of_fragments: 8, fragment_size: 80 } } },
   });
   const seen = new Map<string, { surface: string; seen: number }>();
   for (const hit of data.hits.hits) {
-    for (const fragment of hit.highlight?.annotatedText ?? []) {
-      for (const match of fragment.matchAll(/\[([^\]]+)\]\(([^)]*_hit_term[^)]*)\)/g)) {
-        const id = /placeId%3A([^&)]+)/.exec(match[2])?.[1];
-        if (!id) continue;
-        const entry = seen.get(id) ?? { surface: match[1].trim(), seen: 0 };
-        entry.seen += 1;
-        seen.set(id, entry);
-      }
+    for (const segment of (hit.highlight?.annotatedText ?? []).flatMap(parseWords)) {
+      const id = typeof segment === 'string' || !segment.hit ? undefined : linkOf(segment, 'place');
+      if (typeof segment === 'string' || !id) continue;
+      const entry = seen.get(id) ?? { surface: segment.surface.trim(), seen: 0 };
+      entry.seen += 1;
+      seen.set(id, entry);
     }
   }
   return seen;
@@ -98,7 +101,7 @@ export function registerSearchReferenceData(server: McpServer) {
     {
       title: 'Find persons, places, ships, organisations, polities, concepts, conversions',
       description:
-        'Searches the Globalise reference data by name (any recorded spelling) and/or filters: persons, places, ships, organisations (e.g. VOC), polities (e.g. Mataram), thesaurus concepts (professions, ranks, statuses, identities, document types, commodities) and currency/unit conversions. Filters: classification (a concept; records with it or a narrower one: e.g. a ship type, a place type, an occupation, or for concepts everything below a broader concept), place (records linked to a place or any place within it: persons by place of birth, death, residence or service; ships by places of building and voyages), period (year_from/year_to on the dates of the record). Returns ids to use in search_documents (entities, or place:/role:/concept: fields) and get_record, with dates, places and classifications, and the number of documents that mention each (when count_mentions is on).',
+        'Searches the Globalise reference data by name (any recorded spelling) and/or filters: persons, places, ships, organisations (e.g. VOC), polities (e.g. Mataram), thesaurus concepts (professions, ranks, statuses, identities, document types, commodities; each with its definition) and currency/unit conversions. Filters: classification (a concept; records with it or a narrower one: e.g. a ship type, a place type, an occupation, or for concepts everything below a broader concept), place (records linked to a place or any place within it: persons by place of birth, death, residence or service; ships by places of building and voyages), period (year_from/year_to on the dates of the record). Returns ids to use in search_documents (entities, or after a field: place:<id>, person:<id>, ship:<id>, profession:<id>, concept:<id>) and get_record, with dates, places and classifications, and the number of documents whose text is linked to each: the number that search_documents finds for the id (when count_mentions is on).',
       inputSchema: {
         query: z.string().max(200).optional().describe('Name or term, any spelling; wildcards allowed (e.g. "Coroman*", "koopman", "Pieter Both"). May be left out when filters are given.'),
         kinds: z.array(z.enum(Object.keys(KINDS) as [KindKey, ...KindKey[]])).optional().describe('Which kinds of record to search (default: all; with only filters, the kinds they apply to).'),
@@ -110,12 +113,13 @@ export function registerSearchReferenceData(server: McpServer) {
         place: z.string().optional().describe('A place (id or name): only records linked to it or to a place within it. For places: the places within it.'),
         year_from: z.number().int().min(1000).max(2000).optional().describe('Only records with a date in or after this year (persons, ships, organisations, polities, conversions).'),
         year_to: z.number().int().min(1000).max(2000).optional().describe('Only records with a date in or before this year.'),
-        count_mentions: z.boolean().default(true).describe('Count documents mentioning places (by id), concepts (as role/profession/document type) and named records (by spelling).'),
+        count_mentions: z.boolean().default(true).describe('Count the documents whose text links a mention to each record (documents_with_a_linked_mention: what search_documents finds for the id; a concept with the concepts below it).'),
       },
       annotations: { ...READ_ONLY, title: 'Search reference data' },
     },
     safe(async (args: Args) => {
       const text = (args.query ?? '').trim();
+      checkYears(args.year_from, args.year_to);
       const hasPeriod = args.year_from !== undefined || args.year_to !== undefined;
       const personFilters = !!(args.occupation || args.status || args.identity);
       if (!text && !personFilters && !args.classification && !args.place && !hasPeriod) throw new Error('Give a query (a name or term) or at least one filter (classification, place, year_from/year_to, occupation, status, identity).');
@@ -149,7 +153,10 @@ export function registerSearchReferenceData(server: McpServer) {
       const graph = await placeGraph().catch(() => null);
       const place = args.place && graph ? resolvePlace(graph, args.place) : null;
       if (args.place && !place) throw new Error('The place data could not be loaded, so the place filter cannot be applied.');
-      if (place && graph) resolved.push({ field: 'place', input: args.place, resolved_to: placeName(graph, place.node.id), method: `${place.method}; records linked to it or to a place within it` });
+      if (place && graph) {
+        const overlaps = place.node.overlaps.map((id) => placeName(graph, id));
+        resolved.push({ field: 'place', input: args.place, resolved_to: placeName(graph, place.node.id), method: `${place.method}; records linked to it${overlaps.length ? `, to a record that overlaps it (${overlaps.join(', ')})` : ''} or to a place within ${overlaps.length ? 'them' : 'it'}; places: the places within it` });
+      }
 
       await Promise.all(
         kinds.map(async (key) => {
@@ -170,7 +177,7 @@ export function registerSearchReferenceData(server: McpServer) {
               return;
             }
             if (key === 'places') filter.push({ ids: { values: [...containedPlaces(graph, place.node.id, false).members].map((id) => `place:${id}`) } });
-            else filter.push(placeClause(place.node.id));
+            else filter.push(placeOrOverlapsClause(place.node));
           }
           if (hasPeriod) {
             if (!DATED.includes(key)) {
@@ -183,15 +190,20 @@ export function registerSearchReferenceData(server: McpServer) {
           const data = await esSearch<Record<string, any>>(index, { size: limit, track_total_hits: true, query });
           versions.push(...data.hits.hits.map((h) => h._index));
 
+          // The name search also takes a spelling that is close: said per result.
+          const asked = text && !/[*?]/.test(text) ? normaliseName(text).split(' ').filter(Boolean) : [];
+          const hasWords = (names: string[]) => names.some((name) => asked.every((word) => normaliseName(name).split(' ').some((part) => part.startsWith(word))));
           const items = data.hits.hits.map((hit) => {
             const id = localId(hit._id);
             const years = yearSpan(hit._source);
+            const names = allNames(index, hit._source);
             return {
               id,
-              names: allNames(index, hit._source),
+              names,
+              ...(asked.length && !hasWords(names) ? { match: `a similar spelling: no name of this record has “${text}”` } : {}),
               ...(years.from ? { years: years.from === years.to ? `${years.from}` : `${years.from}–${years.to}` } : {}),
               uri: uriFor(kind, id),
-              object_card_url: objectCardUrl(uriFor(kind, id)),
+              object_card_url: recordPage(kind, id),
               _source: hit._source,
             } as Record<string, any>;
           });
@@ -206,7 +218,7 @@ export function registerSearchReferenceData(server: McpServer) {
                 id,
                 names: [labels.get(id) ?? id], // replaced by all spellings in addPlaceContext
                 uri: uriFor('place', id),
-                object_card_url: objectCardUrl(uriFor('place', id)),
+                object_card_url: recordPage('place', id),
                 note: `the corpus tags the spelling "${attested.get(id)?.surface}" with this place`,
               });
             }
@@ -242,28 +254,29 @@ export function registerSearchReferenceData(server: McpServer) {
       ];
       const portal = Object.fromEntries(
         await Promise.all(
-          Object.keys(out).filter((key) => key in PORTAL_TABS).map(async (key) => [key, await portalSearch({ pills, text: text || undefined, yearFrom: args.year_from, yearTo: args.year_to, tab: PORTAL_TABS[key] })] as const),
+          // A link for each kind that has results.
+          Object.keys(out).filter((key) => PORTAL_TABS.has(key) && out[key].length).map(async (key) => [key, await portalSearch({ pills, text: text || undefined, yearFrom: args.year_from, yearTo: args.year_to, tab: key })] as const),
         ),
       );
 
       return json({
         ...(text ? { query: text } : {}),
-        ...(resolved.length ? { resolved } : {}),
+        ...(resolved.length ? { query_interpretation: resolved } : {}),
         ...(Object.keys(portal).length
           ? {
               search_on_globalise_nl: portal,
               search_on_globalise_nl_note:
-                'The same search on the tabs of the portal. The portal searches names in its own way (no fuzzy matching, plain words in the names), and a region that has no record of its own cannot be searched by name there, so its counts can differ from these.',
+                'The same search on the tabs of the portal. The portal searches names in its own way (plain words in the names and their spelling variants; no similar spellings as here), and a region that has no record of its own cannot be searched by name there, so its counts can differ from these.',
             }
           : {}),
         results: out,
         ...(skipped.length ? { not_searched: skipped } : {}),
         ...(out.places?.length || place ? { place_data_explanation: placeDataExplanation(false) } : {}),
         how_to_use:
-          'Pass ids to search_documents via entities=[…] (places and concepts match by id; persons/ships/organisations/polities by every recorded spelling), or open a record with get_record. For a place with the places inside or around it, use region={"within": id} or {"near": id, "radius_km": …}; explore_places shows its relations. To count persons by occupation, place or decade, use analyze_persons.',
+          'Pass ids to search_documents via entities=[…] or after a field (person:<id>, place:<id>): each finds the mentions that the text links to that record, in any spelling (few organisations and polities are linked: search those by name too). Open a record with get_record. object_card_url is the page of a record on the portal (a concept: its definition and source; a person or ship: names, dates, sources): link the user to it when you name the record. For a place with the places inside or around it, use region={"within": id} or {"near": id, "radius_km": …}; explore_places shows its relations. To count persons by occupation, place or decade, use analyze_persons.',
         provenance: provenance(
           kinds.map((k) => `${config.searchBase}/${INDICES[KINDS[k].index]}/_search`),
-          [CAVEATS.referenceData, CAVEATS.names, 'Mention counts are numbers of documents, not of mentions.', ...(hasPeriod ? ['Dates are those on the record (persons: birth, death, start and end of a status; ships: building, voyages, ownership): a record without dates is not found by a period.'] : [])],
+          [CAVEATS.referenceData, CAVEATS.links, `Counts are numbers of documents, not of mentions: ${LINKED_DOCUMENTS.record}. A concept: ${LINKED_DOCUMENTS.concept}.`, ...(hasPeriod ? ['Dates are those on the record (persons: birth, death, start and end of a status; ships: building, voyages, ownership): a record without dates is not found by a period.'] : [])],
           versions.length ? [...new Set(versions)] : [await indexVersion('documents')],
         ),
       });
@@ -325,38 +338,28 @@ async function addRecordDetails(key: KindKey, items: Array<Record<string, any>>,
       if (sch.length) item.vocabularies = sch.map((v) => labels.get(v) ?? v);
     }
   });
+  // What a concept means, as its record defines it, with where that is from.
+  if (key === 'concepts') {
+    const records = await Promise.all(items.map((item) => conceptRecord(item.id).catch(() => null)));
+    items.forEach((item, i) => Object.assign(item, definitionFields(records[i])));
+  }
 }
 
+/** The documents that the text links to each record or concept: the number that a search for its id finds (usage.ts). */
 async function addMentionCounts(key: KindKey, items: Array<Record<string, any>>) {
   if (key === 'conversions') return;
-  const searches = items.map((item) => {
-    if (key === 'places') return { index: 'documents' as const, body: countBody({ term: { annotatedText: `placeId:${item.id}` } }) };
+  const { kind } = KINDS[key];
+  const counted = await linkedDocuments(items.map((item) => ({ kind, id: item.id })));
+  for (const item of items) {
+    const found = counted.get(`${kind}:${item.id}`);
+    if (!found) continue;
+    item.documents_with_a_linked_mention = found.documents;
     if (key === 'concepts') {
-      return {
-        index: 'documents' as const,
-        body: countBody({
-          bool: {
-            should: [
-              { term: { annotatedText: `personId:${item.id}` } },
-              { match_phrase: { professionIdPaths: item.id } },
-              { match_phrase: { documentTypeIdPaths: item.id } },
-            ],
-            minimum_should_match: 1,
-          },
-        }),
-      };
+      item.linked_to_this_concept_itself = found.itself;
+      if (found.ofThisType) item.documents_of_this_type = found.ofThisType;
+      if (found.conceptsBelow) item.concepts_below_it = found.conceptsBelow;
     }
-    const names: string[] = item.names.filter((n: string) => n.length > 2).slice(0, 20);
-    return {
-      index: 'documents' as const,
-      body: countBody(names.length ? { bool: { should: names.map((n) => ({ match_phrase: { annotatedText: n } })), minimum_should_match: 1 } } : { match_none: {} }),
-    };
-  });
-  const responses = await esMsearch(searches);
-  items.forEach((item, i) => {
-    item.documents_mentioning = countOf(responses[i]);
-    item.count_method = key === 'places' ? 'documents with a place tag linked to this id' : key === 'concepts' ? 'documents using this concept as role tag, profession or document type' : 'documents containing any recorded name as a phrase (approximate; homonyms included)';
-  });
+  }
 }
 
 /** Coordinates, types and "part of" for place results, from the place graph. */

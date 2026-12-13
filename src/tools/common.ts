@@ -1,9 +1,9 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { IndexKey } from '../config.ts';
-import { INDICES } from '../config.ts';
+import { config, INDICES } from '../config.ts';
 import { esSearch } from '../globalise/es.ts';
 import { LruCache } from '../util/cache.ts';
-import { UpstreamError } from '../util/http.ts';
+import { toolCall, UpstreamError } from '../util/http.ts';
 
 /** What every answer carries, so users can see where data came from and how far to trust it. */
 export interface Provenance {
@@ -25,9 +25,9 @@ export function provenance(sources: string[], caveats: string[], indexVersions?:
 
 export const CAVEATS = {
   htr: 'Texts are uncorrected machine transcriptions (HTR) of 17th–18th-century Dutch: expect misreadings and spelling variation; a missing hit is weak evidence.',
-  annotations: 'Entity and event tags are generated automatically and contain errors; place links are automatic too and can be wrong (adjectives and misread words are also linked). The index tags every word by itself: a tagged phrase is one with at least one tagged word, and where a name starts and ends is not recorded.',
-  names: 'Named persons, ships, organisations and polities are matched by spelling, not by id: homonyms cause false hits, unrecorded spellings cause misses.',
-  roles: 'personId tags in the text are role/profession concepts (e.g. koopman), not links to person records. profession: and concept: also find the concepts below the one asked for (query_interpretation says how many); role: finds that concept only.',
+  annotations: 'Entity and event tags are generated automatically and contain errors; the links from words to records (places, persons, ships, organisations, polities) and to thesaurus concepts are automatic too and can be wrong or missing (adjectives and misread words are also linked). The index tags every word by itself: where a name starts and ends is not recorded.',
+  links: 'A search by id (a picked record) finds the mentions that the text links to that record, in any spelling, and nothing else: mentions that were not linked are missed (organisations and polities are hardly linked at all), wrong links are included. A search by name finds the words in that spelling inside a tagged name, whoever or whatever is meant: homonyms cause false hits, other spellings are missed.',
+  concepts: 'profession:, status:, identity:, attribute:, commodity:, shiptype:, document: and concept: find the words that the text links to the concept or to a concept below it (query_interpretation says which concepts); a typed value also finds the word itself inside a mention of that class. A word that is linked to no concept is only found as a word.',
   coverage: 'The corpus is a colonial company archive with uneven coverage across time and places; compare against corpus totals before interpreting counts.',
   regions: 'Regions are built from the place records: coordinates are single points (no boundaries; a large region such as a kingdom or island has one point), "part of" relations are recorded for only some places, and places without coordinates never fall inside a box or radius. Only mentions linked to a place id are found; unlinked or mislinked mentions are missed. Check region.top_linked_places in query_interpretation.',
   documents: 'Document boundaries, titles and dates are partly automatically derived; dates can be year-level approximations.',
@@ -39,7 +39,7 @@ export const CAVEATS = {
 
 const versionCache = new LruCache<string>(20, 60 * 60_000);
 
-/** The concrete index name behind an alias (e.g. annotated-documents.2026.11.05), for citation. */
+/** The concrete index name behind an alias (annotated-documents.2026.12.10 behind an alias of the documents), for citation. */
 export async function indexVersion(index: IndexKey): Promise<string> {
   return versionCache.getOrCompute(index, async () => {
     const data = await esSearch(index, { size: 1, _source: false, query: { match_all: {} } });
@@ -51,22 +51,39 @@ export function json(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 1) }] };
 }
 
-export function errorResult(error: unknown): CallToolResult {
+function errorResult(error: unknown): CallToolResult {
   const message = error instanceof UpstreamError
-    ? `Globalise service error: ${error.message}${error.status === 429 || error.status >= 500 ? ' (the service may be busy; try again shortly or narrow the request)' : ''}`
+    ? `Globalise service error: ${error.message}${error.status === 429 || error.status >= 500 ? ' (the service may be busy; try again shortly or narrow the request)' : error.status === 0 ? ' (the request did not get an answer in time or the service is down; try again, or narrow the request if it was a broad search)' : ''}`
     : error instanceof Error
       ? error.message
       : String(error);
   return { isError: true, content: [{ type: 'text', text: message }] };
 }
 
-/** Wraps a tool handler so failures become readable tool errors instead of protocol errors. */
+/**
+ * Wraps a tool handler so failures become readable tool errors instead of protocol errors, and so
+ * that a call answers within config.toolTimeoutMs: with what took too long, not with silence.
+ */
 export function safe<A>(handler: (args: A) => Promise<CallToolResult>): (args: A) => Promise<CallToolResult> {
   return async (args: A) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The requests of this call know it by this: once it is stopped, no new one is sent for it.
+    const call = { stopped: false };
+    const tooLong = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        call.stopped = true;
+        reject(new Error(`This call took longer than ${Math.round(config.toolTimeoutMs / 1000)} seconds and was stopped; nothing was returned. Narrow it (fewer documents, a year range, a smaller page or sample) or ask for less in one call.`));
+      }, config.toolTimeoutMs);
+    });
     try {
-      return await handler(args);
+      const work = toolCall.run(call, () => handler(args));
+      // What still fails after the call was stopped has nowhere to go.
+      work.catch(() => undefined);
+      return await Promise.race([work, tooLong]);
     } catch (error) {
       return errorResult(error);
+    } finally {
+      clearTimeout(timer);
     }
   };
 }

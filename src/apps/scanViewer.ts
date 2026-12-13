@@ -12,8 +12,9 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { VERSION } from '../config.ts';
 
-export const SCAN_VIEWER_URI = 'ui://globalise/scan-viewer.html';
+const SCAN_VIEWER_URI = 'ui://globalise/scan-viewer.html';
 const MCP_APP_MIME = 'text/html;profile=mcp-app';
 const PROTOCOL_VERSION = '2026-01-26';
 
@@ -32,9 +33,10 @@ const RESOURCE_META = {
 
 let cachedHtml: string | null = null;
 
+// The library inside a <script>: without its source map, and it must not close the tag early.
 function openSeadragonSource(): string {
   const path = createRequire(import.meta.url).resolve('openseadragon/build/openseadragon/openseadragon.min.js');
-  return readFileSync(path, 'utf8').replace(/\/\/# sourceMappingURL=.*$/m, '');
+  return readFileSync(path, 'utf8').replace(/\/\/# sourceMappingURL=.*$/m, '').replace(/<\/(script)/gi, '<\\/$1');
 }
 
 export function registerScanViewer(server: McpServer) {
@@ -49,7 +51,7 @@ export function registerScanViewer(server: McpServer) {
   );
 }
 
-export function viewerHtml(openSeadragon: string): string {
+function viewerHtml(openSeadragon: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -359,7 +361,7 @@ document.addEventListener('securitypolicyviolation', function (e) { window.__dia
 
   status('Connecting to the chat app…');
   request('ui/initialize', {
-    appInfo: { name: 'globalise-scan-viewer', version: '0.3.0' },
+    appInfo: { name: 'globalise-scan-viewer', version: ${JSON.stringify(VERSION)} },
     appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
     protocolVersion: PROTOCOL_VERSION,
   }).then((result) => {

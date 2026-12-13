@@ -13,8 +13,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { VERSION } from '../config.ts';
 
-export const MAP_VIEWER_URI = 'ui://globalise/map-viewer.html';
+const MAP_VIEWER_URI = 'ui://globalise/map-viewer.html';
 const MCP_APP_MIME = 'text/html;profile=mcp-app';
 const PROTOCOL_VERSION = '2026-01-26';
 
@@ -61,7 +62,7 @@ export function registerMapViewer(server: McpServer) {
   );
 }
 
-export function mapHtml(libs: { d3Array: string; d3Geo: string; topojson: string; land: string }): string {
+function mapHtml(libs: { d3Array: string; d3Geo: string; topojson: string; land: string }): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -439,7 +440,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     }
     const off = data.matching_documents - data.documents_mentioning_a_mapped_place;
     if (off > 0) body.append(el('p', off + ' of ' + data.matching_documents + ' matching documents mention no linked place with coordinates; they are not on the map.', 'note'));
-    if (data.places_with_coordinates > data.places_on_map) body.append(el('p', 'Showing the ' + data.places_on_map + ' most mentioned of ' + data.places_with_coordinates + ' places (max_places).', 'note'));
+    if (data.places_with_coordinates > data.places_on_map) body.append(el('p', 'Showing the ' + data.places_on_map + ' most mentioned of ' + data.places_with_coordinates + ' places. Ask in the chat for a denser map to see more.', 'note'));
   }
 
   function centerOn(p) {
@@ -465,7 +466,8 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
     const filters = Object.assign({}, data.filters || {});
     // A place of writing is searched as the settlement, a place mentioned as an entity.
     if (p.settlement) filters.settlement = p.settlement;
-    else filters.entities = [...(filters.entities || []), p.id].slice(0, 10);
+    // The place itself is always among them (a search takes ten).
+    else filters.entities = [...(filters.entities || []).slice(0, 9), p.id];
     try {
       const result = await request('tools/call', { name: 'search_documents', arguments: { ...filters, page_size: 8, snippets_per_document: 1, snippet_format: 'plain', places_per_document: 0, count_mentions: false } });
       if (result && result.isError) throw { message: (result.content && result.content[0] && result.content[0].text) || 'error' };
@@ -473,7 +475,8 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
       const docs = JSON.parse(text.text);
       list.textContent = '';
       list.className = '';
-      list.append(el('div', docs.total + ' documents; first ' + docs.results.length + ' by relevance:', 'note'));
+      list.append(el('div', docs.matching_documents + ' documents; first ' + docs.results.length + ' by relevance:', 'note'));
+      if (!p.settlement && (data.filters && data.filters.entities || []).length > 9) list.append(el('div', 'A search takes ten records: the last of yours was left out for this place.', 'note'));
       for (const d of docs.results) {
         const item = el('div', undefined, 'doc');
         item.append(el('div', d.title || d.document_id, 't'), el('div', [d.date, d.settlement, d.document_id].filter(Boolean).join(' · '), 'note'));
@@ -532,7 +535,7 @@ window.addEventListener('unhandledrejection', function (e) { window.__diag('unha
   resize(); draw();
   status('Connecting to the chat app…');
   request('ui/initialize', {
-    appInfo: { name: 'globalise-map-viewer', version: '0.2.0' },
+    appInfo: { name: 'globalise-map-viewer', version: ${JSON.stringify(VERSION)} },
     appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
     protocolVersion: PROTOCOL_VERSION,
   }).then((result) => {

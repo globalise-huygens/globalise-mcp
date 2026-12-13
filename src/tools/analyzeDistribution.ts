@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { config } from '../config.ts';
+import { overlapsYears } from '../globalise/compile.ts';
 import { esSearch } from '../globalise/es.ts';
 import { conceptLabels } from '../globalise/concepts.ts';
 import { countParts, DATE_BEGIN, languageName } from '../globalise/documentFields.ts';
@@ -8,7 +9,7 @@ import { hasRegion, placeCountsInResult, placeGraph, regionOf, type PlaceNode } 
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
 import { buildFromArgs, documentFilterShape, type DocumentFilterArgs } from './documentFilters.ts';
 
-const DIMENSIONS = ['decade', 'year', 'settlement', 'language', 'place', 'document_type', 'profession', 'archive_series'] as const;
+const DIMENSIONS = ['decade', 'year', 'settlement', 'language', 'place', 'document_type', 'archive_series'] as const;
 type Dimension = (typeof DIMENSIONS)[number];
 
 type Args = DocumentFilterArgs & { dimensions?: Dimension[]; top?: number; archive_depth?: number };
@@ -21,8 +22,6 @@ function aggsFor(dimensions: Dimension[], top: number, archiveDepth: number): Re
     if (dim === 'settlement') aggs.settlement = { terms: { field: 'settlement', size: 2000, missing: '' } };
     if (dim === 'language') aggs.language = { terms: { field: 'language', size: 200, missing: '' } };
     if (dim === 'document_type') aggs.document_type = { terms: { field: 'documentTypeIdPaths.tree', size: top } };
-    // Skip the broadest levels of the profession hierarchy ("Beroepen" tells nobody much).
-    if (dim === 'profession') aggs.profession = { terms: { field: 'professionIdPaths.tree', size: top, include: '([^|]+\\|){2,}[^|]+' } };
     if (dim === 'archive_series') {
       aggs.archive_series = {
         terms: { field: 'eadIdPaths.tree', size: top, include: `([^|]+\\|){${archiveDepth - 1}}[^|]+` },
@@ -49,12 +48,12 @@ export function registerAnalyzeDistribution(server: McpServer) {
     {
       title: 'Analyse how results are distributed',
       description:
-        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, languages, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types, professions and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
+        'Shows how the documents matching a search (same filters as search_documents) are spread over decades/years, places of writing, languages, places mentioned (dimension "place": linked place tags; within the region when one is given, otherwise all linked places), document types and archive series, next to the same breakdown for the whole corpus. per_1000_corpus_documents corrects for the very uneven coverage of the archive: use it, not raw counts, to compare periods or places.',
       inputSchema: {
         ...documentFilterShape,
-        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(8).default(['decade', 'settlement']),
+        dimensions: z.array(z.enum(DIMENSIONS)).min(1).max(7).default(['decade', 'settlement']),
         top: z.number().int().min(3).max(50).default(15).describe('Buckets per dimension (time dimensions are always complete).'),
-        archive_depth: z.number().int().min(2).max(7).default(5).describe('Level in the archive hierarchy for archive_series (5 = series such as "Overgekomen brieven en papieren"; 7 ≈ inventory).'),
+        archive_depth: z.number().int().min(2).max(7).default(4).describe('Level in the archive hierarchy for archive_series: 3 = the series (Overgekomen brieven en papieren), 4 = the series per chamber (default), 5 = a range of inventory numbers, 6 = the inventory, 7 = a part of an inventory (few have parts).'),
       },
       annotations: { ...READ_ONLY, title: 'Analyse distribution' },
     },
@@ -62,12 +61,15 @@ export function registerAnalyzeDistribution(server: McpServer) {
       const dimensions: Dimension[] = [...new Set<Dimension>(args.dimensions ?? ['decade', 'settlement'])];
       const top = args.top ?? 15;
       const built = await buildFromArgs(args);
-      const aggs = aggsFor(dimensions, top, args.archive_depth ?? 5);
+      const aggs = aggsFor(dimensions, top, args.archive_depth ?? 4);
 
-      // The corpus baseline uses the same aggregations without the query (cached across calls).
+      // The corpus to compare with: the same aggregations without the search, in the years of the
+      // search. Without those years a decade at the edge of a year filter would be compared with all
+      // of its documents, and a settlement with those of every period.
+      const baseline = built.years ? overlapsYears(built.years.from, built.years.to)! : { match_all: {} };
       const [result, corpus] = await Promise.all([
         esSearch('documents', { size: 0, track_total_hits: true, query: built.query, aggs }),
-        esSearch('documents', { size: 0, track_total_hits: true, query: { match_all: {} }, aggs: { ...aggs, ...termsForAllKeys(aggs) } }),
+        esSearch('documents', { size: 0, track_total_hits: true, query: baseline, aggs: { ...aggs, ...termsForAllKeys(aggs) } }),
       ]);
       const r = result.aggregations ?? {};
       const c = corpus.aggregations ?? {};
@@ -98,7 +100,7 @@ export function registerAnalyzeDistribution(server: McpServer) {
         if (dimensions.includes('year')) out.year = series((y) => y, String).filter((b) => b.count > 0);
       }
 
-      if (dimensions.includes('place')) out.place = await placeDistribution(built.query, args, top);
+      if (dimensions.includes('place')) out.place = await placeDistribution(built.query, baseline, args, top);
 
       if (dimensions.includes('settlement')) {
         const parts = (buckets: any[]) => {
@@ -123,8 +125,8 @@ export function registerAnalyzeDistribution(server: McpServer) {
         });
       }
 
-      for (const dim of ['document_type', 'profession'] as const) {
-        if (!dimensions.includes(dim)) continue;
+      if (dimensions.includes('document_type')) {
+        const dim = 'document_type';
         const buckets = r[dim]?.buckets ?? [];
         const ids = buckets.flatMap((b: any) => String(b.key).split('|'));
         const labels = await conceptLabels(ids);
@@ -151,9 +153,6 @@ export function registerAnalyzeDistribution(server: McpServer) {
       }
 
       const notes: string[] = [];
-      if (dimensions.includes('profession') && !(c.profession?.buckets ?? []).length) {
-        notes.push('profession: the current documents index has no document-level professions (professionIdPaths is empty), so this dimension is empty. Count a profession in the text with search_documents or count_mentions and profession:<concept>.');
-      }
       if (dimensions.includes('settlement')) notes.push('settlement: a document sent from more than one settlement counts for each of them.');
       if (dimensions.includes('language')) notes.push('language: a document can have more than one language and then counts for each.');
 
@@ -162,14 +161,18 @@ export function registerAnalyzeDistribution(server: McpServer) {
       return json({
         matching_documents: matched,
         corpus_documents: corpusTotal,
+        ...(built.years ? { corpus_is: `the documents of ${built.years.from === built.years.to ? built.years.from : `${built.years.from}–${built.years.to}`}: the years of this search` } : {}),
         share_of_corpus: `${rate(matched, corpusTotal)} per 1000`,
         search_on_globalise_nl: built.portal,
         query_interpretation: built.resolutions,
+        ...(built.recordMatching ? { record_matching: built.recordMatching } : {}),
+        ...(built.spellingVariants ? { spelling_variants: built.spellingVariants } : {}),
+        ...(built.referenceData ? { reference_data: built.referenceData } : {}),
         ...(built.placeExplanation ? { place_search_explanation: built.placeExplanation } : {}),
         distributions: out,
         ...(notes.length ? { notes } : {}),
         how_to_read:
-          'count = matching documents in the bucket; corpus_count = all documents in that bucket (for place: all documents mentioning that place); per_1000_corpus_documents normalises for coverage. Small corpus_counts make rates unstable. Documents are counted by their start date.',
+          `count = matching documents in the bucket; corpus_count = all documents of the corpus in that bucket (for place: all documents mentioning that place)${built.years ? ', within the years of this search' : ''}; per_1000_corpus_documents normalises for coverage. Small corpus_counts make rates unstable. Documents are counted by their start date. A year: inside brackets or under OR in the query is not taken for the years of the search: use year_from and year_to.`,
         provenance: provenance([`${config.searchBase}/${config.documentsIndex}/_search`], [...built.caveats, CAVEATS.coverage], [await indexVersion('documents')]),
       });
     }),
@@ -194,11 +197,13 @@ function termsForAllKeys(aggs: Record<string, any>): Record<string, unknown> {
  * candidates are the linked places of the region, or every linked place when there is no region.
  * The baseline is the number of documents mentioning the place in the whole corpus.
  */
-async function placeDistribution(query: Record<string, unknown>, args: Args, top: number) {
+async function placeDistribution(query: Record<string, unknown>, baseline: Record<string, unknown>, args: Args, top: number) {
   const graph = await placeGraph();
   const candidates: PlaceNode[] = hasRegion(args.region) ? regionOf(graph, args.region).linked : [...graph.nodes.values()].filter((n) => n.documents > 0);
   const counts = await placeCountsInResult(query, candidates);
   const topEntries = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, top);
+  // The documents that mention each of these places in the corpus to compare with: all of it, or its years.
+  const inCorpus = 'match_all' in baseline ? null : await placeCountsInResult(baseline, topEntries.map(([id]) => graph.nodes.get(id)!));
   return topEntries
     .map(([id, count]) => {
       const node = graph.nodes.get(id)!;
@@ -208,8 +213,8 @@ async function placeDistribution(query: Record<string, unknown>, args: Args, top
         ...(node.point ? { lat: node.point.lat, lon: node.point.lon } : {}),
         part_of: node.parents.map((p) => graph.nodes.get(p)?.label ?? p),
         count,
-        corpus_count: node.documents,
-        per_1000_corpus_documents: rate(count, node.documents),
+        corpus_count: inCorpus ? (inCorpus.get(id) ?? 0) : node.documents,
+        per_1000_corpus_documents: rate(count, inCorpus ? (inCorpus.get(id) ?? 0) : node.documents),
       };
     });
 }

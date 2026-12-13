@@ -12,8 +12,9 @@
 //   conversion CU_Uijt_1065                    currency/unit conversions (rates at a place and date)
 //
 // The object indices key their records as "<kind>:<id>" (place:GLOB2_937), and their hierarchy
-// fields hold such keys too; the documents index still uses the bare ids (placeId:GLOB2_937).
-// Use esId / localId to go between the two.
+// fields hold such keys too; the text of the documents links a word to a record with the same key
+// as a token (place:GLOB2_937, person:Person_26312, group:ORG_1). Use esId / localId to go between
+// a key and a bare id.
 
 import { config } from '../config.ts';
 
@@ -39,8 +40,11 @@ export interface ParsedId {
 }
 
 const KINDS: EntityKind[] = ['document', 'scan', 'inventory', 'person', 'place', 'group', 'polity', 'ship', 'voyage', 'thesaurus', 'conversion'];
-const SCAN_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)$/;
-const DOCUMENT_RE = /^(NL-HaNA_[\d.]+)_([^_]+)_(\d+)-(\d+)$/;
+const SCAN_RE = /^(NL-HaNA_[\d.]+)_([0-9A-Za-z]+)_(\d+)$/;
+const DOCUMENT_RE = /^(NL-HaNA_[\d.]+)_([0-9A-Za-z]+)_(\d+)-(\d+)$/;
+// An id is letters, digits and _ . + - (every id of the indices is). It becomes a part of the
+// address of a record, which the id service redirects to the object store: nothing else may get there.
+const ID_RE = /^[\w.+-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const uriFor = (kind: EntityKind, id: string): string => `${config.dataBase}/${kind === 'scan' ? 'canvas' : kind}:${id}`;
@@ -70,11 +74,12 @@ export function parseId(input: string): ParsedId | null {
 
   const prefixed = /^([a-z]+):(.+)$/.exec(value);
   if (prefixed) {
-    const prefix = prefixed[1] === 'canvas' ? 'scan' : prefixed[1] === 'organisation' ? 'group' : prefixed[1];
+    if (!ID_RE.test(prefixed[2])) return null;
+    const prefix = prefixed[1] === 'canvas' ? 'scan' : prefixed[1] === 'organisation' ? 'group' : prefixed[1] === 'concept' ? 'thesaurus' : prefixed[1];
     const kind = KINDS.find((k) => k === prefix);
     if (kind) return { kind, id: prefixed[2], uri: uriFor(kind, prefixed[2]) };
-    if (prefixed[1] === 'concept') return { kind: 'thesaurus', id: prefixed[2], uri: uriFor('thesaurus', prefixed[2]) };
   }
+  if (!ID_RE.test(value)) return null;
 
   const kind = guessKind(value);
   return kind ? { kind, id: value, uri: uriFor(kind, value) } : null;
@@ -139,10 +144,6 @@ export function documentContainsScan(documentId: string, scanId: string): boolea
   return n >= Number(doc[3]) && n <= Number(doc[4]);
 }
 
-export function documentInventory(documentId: string): string | null {
-  return DOCUMENT_RE.exec(documentId)?.[2] ?? SCAN_RE.exec(documentId)?.[2] ?? null;
-}
-
 // --- Links into the Globalise viewer -----------------------------------------------------------
 // The viewer's paths name an inventory, a scan or a document by their page numbers
 // (createViewerPath in the portal's @globalise/common/uri):
@@ -194,8 +195,20 @@ export function viewerUrlForDocument(documentId: string, highlight?: ViewerHighl
   return `${path}?${new URLSearchParams({ q: highlight.q, snippet: highlight.snippet })}`;
 }
 
-/** The portal's object card for any reference record (person, place, ship, concept, ...). */
-export const objectCardUrl = (uri: string): string => `${config.portalBase}/object-card/?${new URLSearchParams({ uri })}`;
+/**
+ * The page of a reference record or concept on the portal, its object card: the address of the
+ * record with the portal as host (createObjectCardPath in the portal). The one place that makes it.
+ */
+export const recordPage = (kind: EntityKind, id: string): string => `${config.portalBase}/hdl:20.500.14722/${kind}:${localId(id)}`;
+
+/** The kinds of record that have such a page. */
+export const hasRecordPage = (kind: EntityKind): boolean => ['person', 'place', 'ship', 'group', 'polity', 'thesaurus', 'conversion'].includes(kind);
+
+/** An address of the Globalise data, on the host of now or the one before it. */
+export const isGlobaliseUri = (id: unknown): id is string => typeof id === 'string' && /^https:\/\/(id\.globalise\.nl|data\.globalise\.huygens\.knaw\.nl)\/hdl:20\.500\.14722\//.test(id);
+
+/** Opens an inventory (a volume) in the viewer, at its first scan. */
+export const viewerUrlForInventory = (inventory: string): string => viewerPath(inventory);
 
 /** IIIF Image API URL for a scaled version or a region of an image service. */
 export function iiifImageUrl(serviceId: string, options: { region?: string; width?: number } = {}): string {
