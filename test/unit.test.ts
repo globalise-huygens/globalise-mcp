@@ -16,6 +16,7 @@ import { encodeBody, fetchJson, toolCall, withUpstreamSlot } from '../src/util/h
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
 import { locateInText, locateQuote } from '../src/globalise/scan.ts';
+import { archivePlacements, documentTitleAndDate, tableOfContents } from '../src/globalise/inventory.ts';
 import { RateLimiter } from '../src/util/rateLimit.ts';
 import { LruCache } from '../src/util/cache.ts';
 import { Semaphore } from '../src/util/semaphore.ts';
@@ -934,5 +935,76 @@ describe('reference data as context', () => {
     expect(recordPage('thesaurus', 'thesaurus:45598da5-1a81-436e-939c-80f064ea0043')).toBe(
       'https://globalise.nl/hdl:20.500.14722/thesaurus:45598da5-1a81-436e-939c-80f064ea0043',
     );
+  });
+});
+
+describe('the files of an inventory', () => {
+  const D = 'https://id.globalise.nl/hdl:20.500.14722/inventory:2021.manifest/range/';
+  const canvas = (n: string) => ({ id: `https://id.globalise.nl/hdl:20.500.14722/canvas:NL-HaNA_1.04.02_2021_${n}`, type: 'Canvas' });
+  const meta = (label: string, value: string) => ({ label: { en: [label] }, value: { none: [value] } });
+  const manifest = {
+    structures: [
+      {
+        id: `${D}top`,
+        type: 'Range',
+        items: [
+          { id: `${D}NL-HaNA_1.04.02_2021_0005-0005`, type: 'Range', label: { en: ['[Letter]'] }, metadata: [meta('Title', '[Letter]')], items: [canvas('0005')] },
+          // Two items of the table of contents on the same scans: one document of the index.
+          { id: `${D}NL-HaNA_1.04.02_2021_0642-0643`, type: 'Range', metadata: [meta('Title', 'Generale lijste'), meta('Date', '1725-12-31 / 1725-12-31')], items: [canvas('0642'), canvas('0643')] },
+          {
+            id: `${D}NL-HaNA_1.04.02_2021_0642-0643`,
+            type: 'Range',
+            metadata: [meta('Title', 'Idem der volkeren'), meta('Date', '1725-08-01 / 1725-08-31')],
+            // A part inside a document is not a document of the index.
+            items: [canvas('0642'), { id: `${D}NL-HaNA_1.04.02_2021_0642-0643/0643-0643`, type: 'Range', items: [canvas('0643')] }, canvas('0643')],
+          },
+        ],
+      },
+    ],
+  };
+
+  it('lists the top-level Ranges as documents, merging two items on the same scans', () => {
+    expect(tableOfContents(manifest)).toEqual([
+      { document_id: 'NL-HaNA_1.04.02_2021_0005-0005', scans: 1, entries: [{ title: '[Letter]', date: null }] },
+      {
+        document_id: 'NL-HaNA_1.04.02_2021_0642-0643',
+        scans: 2,
+        entries: [
+          { title: 'Generale lijste', date: '1725-12-31' },
+          { title: 'Idem der volkeren', date: '1725-08-01 / 1725-08-31' },
+        ],
+      },
+    ]);
+    expect(tableOfContents({})).toEqual([]);
+  });
+
+  it('reads the title and date of a document record', () => {
+    const timespan = { begin_of_the_begin: '1725-08-31T00:00:00', end_of_the_end: '1725-08-31T23:59:59' };
+    expect(documentTitleAndDate({ title: { type: 'Title', content: 'Idem der volkeren' }, produced_by: { timespan } })).toEqual({ title: 'Idem der volkeren', date: '1725-08-31' });
+    expect(documentTitleAndDate({ title: { content: '[Unknown document]' }, produced_by: { timespan: null } })).toEqual({ title: '[Unknown document]', date: null });
+  });
+
+  it('places each inventory in the archive, in every series it is in', () => {
+    const inventory = (n: string) => ({ id: `https://id.globalise.nl/hdl:20.500.14722/inventory:${n}`, type: 'CuratedHolding', identified_by: [{ type: 'Identifier', content: n }] });
+    const set = {
+      type: 'Set',
+      member: [
+        {
+          type: 'Set',
+          _label: '1.04.02 - Inventaris VOC',
+          member: [
+            { type: 'Set', _label: 'div.nrs.kopie-resoluties-van-gg - Kopie-resoluties', member: [inventory('1053'), inventory('1059')] },
+            { type: 'Set', _label: '1053-1055 - Overgekomen brieven', member: [inventory('1053')] },
+          ],
+        },
+      ],
+    };
+    const placements = archivePlacements(set);
+    expect(placements.get('1053')).toEqual([
+      { path: '1.04.02 - Inventaris VOC • div.nrs. Kopie-resoluties', series_inventories: 2, previous_inventory: null, next_inventory: '1059' },
+      { path: '1.04.02 - Inventaris VOC • 1053-1055 - Overgekomen brieven', series_inventories: 1, previous_inventory: null, next_inventory: null },
+    ]);
+    expect(placements.get('1059')?.[0].previous_inventory).toBe('1053');
+    expect(placements.has('4085')).toBe(false);
   });
 });

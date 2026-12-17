@@ -115,9 +115,16 @@ matters for their question, and whenever they want to know more:
 
 const DATA_MODEL = `# Data model: how Globalise objects relate
 
+CATALOG: <data>/catalog.json lists every file that lists the data: paged indexes of all records of
+ each kind (person:index/page-1.json, document:index/page-1.json, …), the IIIF Collection of all
+ inventory manifests (<data>/inventory:collection) and the archive hierarchy (<data>/inventory:set).
+
 ARCHIVE (NL-HaNA 1.04.02, VOC)
+ │  <data>/inventory:set  the parts and series of the archive down to each inventory; an inventory
+ │  can be in more than one series (get_record on an inventory gives its places, as archive)
  └─ INVENTORY (e.g. 1968) = usually one bound volume = one IIIF Manifest
-     │  <data>/inventory:1968.manifest  (scans, table of contents as IIIF Ranges)
+     │  <data>/inventory:1968.manifest  (scans, table of contents as IIIF Ranges: one top-level
+     │  Range per document of the index, with the same id)
      └─ SCAN (e.g. NL-HaNA_1.04.02_1968_0347) = one page image = IIIF Canvas
          │  <data>/canvas:NL-HaNA_1.04.02_1968_0347
          │  annotation pages per scan:

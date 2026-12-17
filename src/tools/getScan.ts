@@ -4,9 +4,8 @@ import { z } from 'zod';
 import { scanViewerToolMeta } from '../apps/scanViewer.ts';
 import { pageTranslation, TRANSLATION_NOTE } from '../globalise/translations.ts';
 import { config } from '../config.ts';
-import { dateOf } from '../globalise/documentFields.ts';
-import { esSearch } from '../globalise/es.ts';
-import { documentContainsScan, documentScanIds, iiifImageUrl, parseId, scanRef, uriFor, viewerUrlForScan } from '../globalise/ids.ts';
+import { documentScanIds, iiifImageUrl, parseId, scanRef, viewerUrlForScan } from '../globalise/ids.ts';
+import { containingDocument, type ContainingDocument } from '../globalise/inventory.ts';
 import { fetchImageBase64, locateQuote, scanAnnotations, scanImage, scanTranscription } from '../globalise/scan.ts';
 import { namedRecords, RECORD_PAGES } from '../globalise/referenceContext.ts';
 import { CAVEATS, provenance, READ_ONLY, safe } from './common.ts';
@@ -50,7 +49,7 @@ export function registerGetScan(server: McpServer) {
         scanImage(ref),
         scanTranscription(ref.scanId),
         args.annotations === false ? Promise.resolve({ annotations: [], notRead: [] }) : scanAnnotations(ref.scanId),
-        // The document is looked up in the index: without the index the page itself is still returned.
+        // The document is looked up in the table of contents of the manifest: without it the page itself is still returned.
         containingDocument(ref.scanId, ref.inventory).catch((error: unknown) => ({ failed: error instanceof Error ? error.message : String(error) })),
       ]).then(([image, transcription, annotated, found]) => [image, transcription, annotated, found] as const);
       const documentFailed = document && 'failed' in document ? document.failed : null;
@@ -77,7 +76,7 @@ export function registerGetScan(server: McpServer) {
         uri: ref.canvasUri,
         inventory: ref.inventory,
         document: inDocument,
-        ...(documentFailed ? { document_note: `The document of this scan could not be looked up in the index (${documentFailed}), so its translation and the scans before and after it are not given.` } : !inDocument ? { document_note: 'No document of the index has this scan.' } : {}),
+        ...(documentFailed ? { document_note: `The document of this scan could not be looked up in the table of contents of its inventory (${documentFailed}), so its translation and the scans before and after it are not given.` } : !inDocument ? { document_note: 'No document of the table of contents of its inventory has this scan.' } : documentNote(inDocument)),
         navigation: {
           position_in_document: position >= 0 ? position + 1 : null,
           scans_in_document: scansInDocument.length || null,
@@ -160,21 +159,16 @@ export function registerGetScan(server: McpServer) {
   );
 }
 
-// The inventory with most documents has some 700.
-const MAX_DOCUMENTS_OF_INVENTORY = 5000;
-
-/** The document that contains a scan: documents are scan ranges within an inventory. */
-async function containingDocument(scanId: string, inventory: string) {
-  const data = await esSearch<Record<string, any>>('documents', {
-    size: MAX_DOCUMENTS_OF_INVENTORY,
-    track_total_hits: true,
-    _source: ['identifier', 'title', 'dateBegin', 'dateEnd'],
-    query: { term: { inventoryNumber: inventory } },
-  });
-  const hit = data.hits.hits.find((h) => documentContainsScan(String(h._source.identifier), scanId));
-  // Not found among a part of the documents is not "in no document".
-  if (!hit && data.hits.total.value > data.hits.hits.length) throw new Error(`inventory ${inventory} has ${data.hits.total.value} documents, more than are read to find the one of a scan (${MAX_DOCUMENTS_OF_INVENTORY})`);
-  if (!hit) return null;
-  const s = hit._source;
-  return { document_id: s.identifier, title: s.title, date: dateOf(s), uri: uriFor('document', s.identifier) };
+/** What the answer says about a document that has no date of its own, or shares the scan with another. */
+function documentNote(document: ContainingDocument): { document_note?: string } {
+  const notes = [
+    document.table_of_contents_entries
+      ? 'The document holds more than one item of the table of contents (table_of_contents_entries, each with its title and date): title and date are those of the record of the document, and search results can give another of these items as its title.'
+      : '',
+    document.date_is_of_the_inventory ? 'The record of the document has no date: date is that of its inventory, as the search index gives an undated document.' : '',
+    document.also_in_documents?.length
+      ? `This scan is also in ${document.also_in_documents.join(', ')} (one document can end on the scan where the next begins); translation and navigation are those of ${document.document_id}. get_document gives the other.`
+      : '',
+  ].filter(Boolean);
+  return notes.length ? { document_note: notes.join(' ') } : {};
 }
