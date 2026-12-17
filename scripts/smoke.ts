@@ -207,7 +207,7 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['get_record', { id: 'gzm_ship0511', property: 'moved_by', limit: 2 }, has('items', 'total_items')],
   ['get_record', { id: 'ORG_1' }, has('object_card_url', 'corpus_usage.documents_with_a_linked_mention')],
   ['get_record', { id: 'Polity_96' }, has('object_card_url')],
-  ['get_record', { id: 'inventory:1968' }, has('viewer_url', 'documents', 'scans')],
+  ['get_record', { id: 'inventory:1968' }, has('viewer_url', 'documents', 'scans', 'archive', 'documents_total')],
   ['get_record', { id: 'NL-HaNA_1.04.02_1968_0347-0350' }, has('viewer_url', 'json_ld')],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }, (r) =>
     (r.located_quote?.in_document_text?.found && r.located_quote.matches?.[0]?.scan_id === 'NL-HaNA_1.04.02_1968_0347' && r.tagged_entities?.totals?.places >= r.tagged_entities.places.length && r.text?.content
@@ -218,7 +218,7 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
     (r.quote_location?.found && r.quote_location.matched_words === 5 && r.image?.quote_crop && r.annotations?.length && r.annotations.some((a: any) => a.viewer_url) && r.navigation?.next_scan === 'NL-HaNA_1.04.02_1968_0348'
       ? null
       : `the quote is not on the page, or no annotations: ${JSON.stringify(r.quote_location)}`)],
-  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', text: 'both', image: 'page', image_width: 300, translation: false }, has('text_normalized', 'text_diplomatic', 'viewer_url')],
+  ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1968_0347', text: 'both', image: 'page', image_width: 300, translation: false }, has('text_normalized', 'text_diplomatic', 'viewer_url', 'document.document_id', 'document.title')],
   // A passage that is narrower than the image asked for, with a word broken off at the end of a line.
   ['get_scan', { scan_id: 'NL-HaNA_1.04.02_1593_0332', quote: "Zwaarde Croon Commandeur over 'T koninkrijck Jaffanapatnam", image: 'quote', annotations: false, text: 'none', translation: false }, (r) =>
     (r.quote_location?.found && r.quote_location.matched_words === 7 && /,\d+\/\d+,\/0\/default\.jpg$/.test(r.image?.quote_crop ?? '') ? null : `the passage is not found whole: ${JSON.stringify(r.quote_location)}`)],

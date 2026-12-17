@@ -1,18 +1,17 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { config } from '../config.ts';
-import { dateOf } from '../globalise/documentFields.ts';
-import { countBody, countOf, esMsearch, esSearch } from '../globalise/es.ts';
+import { countBody, countOf, esMsearch } from '../globalise/es.ts';
 import { hasRecordPage, manifestUri, parseId, recordPage, uriFor, viewerUrlForDocument, viewerUrlForInventory, type EntityKind } from '../globalise/ids.ts';
 import { recordProperty, summariseRecord } from '../globalise/linkedart.ts';
 import { variantsFor } from '../globalise/lookup.ts';
 import { broaderChains, placeGraph } from '../globalise/places.ts';
 import { conceptClause, INDEX_OF_KIND, referenceRecordsAt } from '../globalise/records.ts';
 import { indexSummary } from '../globalise/referenceContext.ts';
+import { inventoryDocuments, inventoryPlacements, INVENTORY_SET } from '../globalise/inventory.ts';
 import { inventoryInfo } from '../globalise/scan.ts';
 import { linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { fetchJson } from '../util/http.ts';
-import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
+import { CAVEATS, json, provenance, READ_ONLY, safe } from './common.ts';
 
 type Args = { id: string; property?: string; offset?: number; limit?: number };
 
@@ -156,18 +155,18 @@ async function usageFor(kind: EntityKind, id: string): Promise<Record<string, un
   };
 }
 
+/** The documents an inventory answer lists; documents_total counts them all. */
+const MAX_INVENTORY_DOCUMENTS = 200;
+
 async function inventorySummary(inventory: string) {
-  const [info, docs] = await Promise.all([
+  const [info, documents, placements] = await Promise.all([
     inventoryInfo(inventory),
-    esSearch<Record<string, any>>('documents', {
-      size: 200,
-      _source: ['identifier', 'title', 'dateBegin', 'dateEnd', 'scanCount', 'settlement', 'archiveDescription'],
-      query: { term: { inventoryNumber: inventory } },
-      sort: [{ dateBegin: 'asc' }],
-      track_total_hits: true,
-    }),
+    inventoryDocuments(inventory),
+    // Without the inventory set the rest of the answer stands.
+    inventoryPlacements(inventory).catch((error: unknown) => (error instanceof Error ? error.message : String(error))),
   ]);
-  const first = docs.hits.hits[0]?._source;
+  const listed = documents.slice(0, MAX_INVENTORY_DOCUMENTS);
+  const shared = documents.some((doc) => doc.entries.length > 1);
   return {
     kind: 'inventory',
     inventory,
@@ -175,17 +174,29 @@ async function inventorySummary(inventory: string) {
     scans: info.scanCount,
     manifest: manifestUri(inventory),
     metadata: info.metadata,
-    archive_path: first?.archiveDescription,
-    documents_total: docs.hits.total.value,
-    ...(docs.hits.total.value > docs.hits.hits.length ? { documents_note: `The first ${docs.hits.hits.length} documents by date are listed; search_documents with inventory="${inventory}" pages through all of them.` } : {}),
-    documents: docs.hits.hits.map((h) => ({
-      document_id: h._source.identifier,
-      title: h._source.title,
-      date: dateOf(h._source),
-      scans: h._source.scanCount,
-      settlement: h._source.settlement || null,
+    ...(typeof placements === 'string'
+      ? { archive_note: `Its place in the archive could not be read from the inventory set (${placements}).` }
+      : placements.length
+        ? {
+            archive: placements,
+            archive_note: `Where the inventory is in the archive (NL-HaNA 1.04.02), from the inventory set${placements.length > 1 ? `: it is in ${placements.length} series` : ''}. series_inventories = the inventories of that series; previous_inventory and next_inventory are its neighbours there (get_record with inventory:<number>).`,
+          }
+        : { archive_note: 'This inventory is not in the inventory set, so its place in the archive is not known here.' }),
+    documents_total: documents.length,
+    documents_note: [
+      'The documents of the inventory, in the order of its table of contents (the manifest); search_documents and get_document find them by document_id.',
+      documents.length > listed.length ? `The first ${listed.length} are listed; search_documents with inventory="${inventory}" pages through all of them.` : '',
+      shared ? 'A document with table_of_contents_entries holds more than one item of the table of contents on the same scans: title and date are those of the first; the record of the document and the search results can give another of these items as its title.' : '',
+      'date is null where the table of contents gives none; the index (and so the search results) gives such a document the date of the inventory (metadata.Date).',
+    ].filter(Boolean).join(' '),
+    documents: listed.map((doc) => ({
+      document_id: doc.document_id,
+      title: doc.entries[0].title,
+      date: doc.entries[0].date,
+      scans: doc.scans,
+      ...(doc.entries.length > 1 ? { table_of_contents_entries: doc.entries } : {}),
     })),
-    provenance: provenance([manifestUri(inventory), `${config.searchBase}/${config.documentsIndex}/_search`], [CAVEATS.documents], [await indexVersion('documents')]),
+    provenance: provenance([manifestUri(inventory), INVENTORY_SET], [CAVEATS.documents]),
     uri: uriFor('inventory', inventory),
     viewer_url: viewerUrlForInventory(inventory),
   };
