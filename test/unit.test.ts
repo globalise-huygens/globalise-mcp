@@ -11,7 +11,7 @@ import { encodePill, leaves, marksText, parse, searchesTranslation, toQuery, typ
 import { resembles, withNames } from '../src/globalise/lookup.ts';
 import { definitionFields, readDefinitions } from '../src/globalise/concepts.ts';
 import { expandableWords, withVariants } from '../src/globalise/variants.ts';
-import { categoryToken, countParts, EVENT_TYPES, FIELDS, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, settlementPlace } from '../src/globalise/documentFields.ts';
+import { categoryToken, countParts, EVENT_TYPES, FIELDS, findEventToken, findField, hasPart, languageCode, languageCodes, languageName, LEAST_LINKED, settlementPlace } from '../src/globalise/documentFields.ts';
 import { encodeBody, fetchJson, toolCall, withUpstreamSlot } from '../src/util/http.ts';
 import { tallyFragments } from '../src/globalise/mentions.ts';
 import { broaderChains, buildPlaceGraph, distanceKm, inBox, parsePoint, placesInFragments, regionOf, resolvePlace } from '../src/globalise/places.ts';
@@ -24,6 +24,8 @@ import { clientOf, createMcpFetchHandler } from '../src/fetchHandler.ts';
 import { CAVEATS, provenance } from '../src/tools/common.ts';
 import { portalSearch, queryMarkdown } from '../src/globalise/portalSearch.ts';
 import { treeOfArgs, type DocumentFilterArgs } from '../src/tools/documentFilters.ts';
+import { linkedAdvice } from '../src/globalise/usage.ts';
+import { SERVER_INSTRUCTIONS, TOPICS } from '../src/knowledge.ts';
 
 describe('ids', () => {
   it('recognises bare ids, prefixed ids and URIs', () => {
@@ -362,6 +364,8 @@ describe('query language', () => {
     );
     // Between the brackets of its field the names stand next to the record.
     expect(toQuery(withNames(tree('person:(@{person|person%3APerson_1|x} OR pietersz)')!, person))).toBe('person:(@{person|person%3APerson_1|x} OR "Jan Coen" OR "ian coen" OR pietersz)');
+    // An organisation has a class of its own, as a person: its names inside a tagged organisation.
+    expect(toQuery(withNames(tree('@{organisation|group%3AORG_1|x}')!, names('organisation', 'group:ORG_1', ['VOC'], ['comp:'])))).toBe('organisation:(@{organisation|group%3AORG_1|x} OR "VOC" OR "comp:")');
     // A polity has no class of its own: its names as an organisation or a place.
     expect(toQuery(withNames(tree('@{polity|polity%3APolity_6|x}')!, names('polity', 'polity:Polity_6', ['Mataram'])))).toBe('@{polity|polity%3APolity_6|x} OR organisation:"Mataram" OR place:"Mataram"');
     // What it writes is read back as the same search, and a record without names stays as it is.
@@ -929,6 +933,25 @@ describe('reference data as context', () => {
     expect(readDefinitions([{ '@language': 'en', '@value': 'A double rupee from Surat\n[Globalise definition]' }]).definitions).toEqual([{ text: 'A double rupee from Surat', source: 'Globalise' }]);
     expect(definitionFields(readDefinitions(undefined))).toEqual({ definition: null });
     expect(definitionFields(null).definition_note).toMatch(/could not be read/);
+  });
+
+  it('says how to search an organisation or a polity, by the number of documents linked to it', () => {
+    // Most organisations and polities are linked nowhere: those by name.
+    expect(linkedAdvice('group', 0)).toMatch(/no text is linked to this organisation.*organisation:"…"/);
+    expect(linkedAdvice('polity', 0)).toMatch(/no text is linked to this polity.*organisation:"…" or place:"…"/);
+    // A linked organisation is not a polity: not "few mentions are linked".
+    expect(linkedAdvice('group', 217_937)).toMatch(/^not every mention of an organisation is linked/);
+    expect(linkedAdvice('polity', 1168)).toMatch(/^few mentions of polities are linked/);
+    // A number that could not be counted says nothing about the record itself.
+    expect(linkedAdvice('group', null)).toBe(linkedAdvice('group', 1));
+    expect(linkedAdvice('person', 0)).toBe('');
+  });
+
+  it('says of every search by id which records are linked least, in the same words', () => {
+    expect(CAVEATS.links).toContain(LEAST_LINKED);
+    expect(LEAST_LINKED).toMatch(/polities are rarely linked.*large organisations.*linked well.*most other organisations nowhere/);
+    // As it was until the index was written again (13–17 December 2026): organisations hardly linked.
+    for (const text of [...Object.values(TOPICS), SERVER_INSTRUCTIONS, ...Object.values(CAVEATS)]) expect(text).not.toMatch(/hardly linked|few (mentions|organisations)/i);
   });
 
   it('gives the page of a record', () => {

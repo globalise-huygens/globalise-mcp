@@ -205,8 +205,11 @@ const calls: Array<[string, Record<string, unknown>, Check?]> = [
   ['get_record', { id: 'e0c5801f-60f4-4a54-bd3b-9f40a8f78e3e' }, has('object_card_url', 'concept.prefLabels', 'corpus_usage.what_is_counted')],
   ['get_record', { id: 'gzm_ship0511' }, has('object_card_url', 'index_view')],
   ['get_record', { id: 'gzm_ship0511', property: 'moved_by', limit: 2 }, has('items', 'total_items')],
-  ['get_record', { id: 'ORG_1' }, has('object_card_url', 'corpus_usage.documents_with_a_linked_mention')],
-  ['get_record', { id: 'Polity_96' }, has('object_card_url')],
+  // The Company is linked in most documents: its record does not say to search it by name, as that of a polity does.
+  ['get_record', { id: 'ORG_1' }, (r) =>
+    has('object_card_url', 'corpus_usage.documents_with_a_linked_mention')(r) ??
+    (r.corpus_usage.documents_with_a_linked_mention > 100_000 && /not every mention of an organisation is linked/.test(r.corpus_usage.what_is_counted) ? null : `the Company is not linked as it was: ${JSON.stringify(r.corpus_usage)}`)],
+  ['get_record', { id: 'Polity_96' }, (r) => has('object_card_url')(r) ?? (/polit/.test(r.corpus_usage?.what_is_counted ?? '') ? null : `nothing on how little polities are linked: ${JSON.stringify(r.corpus_usage)}`)],
   ['get_record', { id: 'inventory:1968' }, has('viewer_url', 'documents', 'scans', 'archive', 'documents_total')],
   ['get_record', { id: 'NL-HaNA_1.04.02_1968_0347-0350' }, has('viewer_url', 'json_ld')],
   ['get_document', { document_id: 'NL-HaNA_1.04.02_1968_0347-0350', max_chars: 600, locate_quote: 'Specificatie van alle soodanige dranken' }, (r) =>

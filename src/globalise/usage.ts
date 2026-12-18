@@ -25,6 +25,19 @@ export const LINKED_DOCUMENTS = {
     'documents_with_a_linked_mention = the documents with a word that is linked to this concept or to a concept below it: what search_documents finds for its id (concept:<id>, entities=[id]); linked_to_this_concept_itself = those linked to the concept itself; documents_of_this_type = the documents of this type or a type below it (doctype:<id>)',
 } as const;
 
+/**
+ * What the number of documents of an organisation or a polity says about how to search it: most
+ * of them are linked nowhere, and the others not in every mention. Nothing for the other kinds.
+ */
+export function linkedAdvice(kind: EntityKind, documents: number | null): string {
+  if (kind !== 'group' && kind !== 'polity') return '';
+  const [one, many, fields] = kind === 'group' ? ['organisation', 'organisations', 'organisation:"…"'] : ['polity', 'polities', 'organisation:"…" or place:"…"'];
+  if (documents === 0) return `no text is linked to this ${one}, as to most ${many}: search it by name, as the texts spell it (${fields})`;
+  return kind === 'group'
+    ? 'not every mention of an organisation is linked: record_matching of search_documents gives the number of documents with its names as well'
+    : 'few mentions of polities are linked, so also search by name (record_matching of search_documents gives the number of documents with its names as well)';
+}
+
 /** The documents that the text links to each of these records and concepts, by `kind:id`; null for a kind that the text is not linked to. */
 export async function linkedDocuments(refs: Array<{ kind: EntityKind; id: string }>): Promise<Map<string, LinkedDocuments | null>> {
   const concepts = refs.filter((ref) => ref.kind === 'thesaurus').map((ref) => localId(ref.id));
