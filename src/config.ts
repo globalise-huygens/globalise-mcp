@@ -8,7 +8,7 @@ const envInt = (key: string, fallback: number): number => {
 };
 
 /** The version of this server: in serverInfo, /healthz and the User-Agent of its requests. Keep in step with package.json. */
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 
 export const config = {
   /** Elasticsearch proxy with the documents index and the *-objects indices of the reference data. */
