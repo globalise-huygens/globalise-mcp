@@ -240,7 +240,7 @@ export function registerSearchDocuments(server: McpServer) {
           : {}),
         next_steps: results.length
           ? 'Give context from reference_data and link the records and concepts you name to their pages (object_card_url; document_type_records has the page of each document type, where its definition is). Use get_document for full text and tags, get_scan (with quote=…) to verify a passage on the scan, analyze_distribution to see how documents spread over time and places, count_mentions for total occurrences.'
-          : 'No hits. Try spelling variants (OR), wildcards (*), fuzzy (~1), fewer filters, a name instead of an id (few organisations and polities are linked), or an id from search_reference_data.',
+          : 'No hits. Try spelling variants (OR), wildcards (*), fuzzy (~1), fewer filters, a name instead of an id (a record can be linked nowhere, as most organisations and polities are), or an id from search_reference_data.',
         provenance: provenance(
           [`${config.searchBase}/${config.documentsIndex}/_search`],
           [...built.caveats, CAVEATS.verify],

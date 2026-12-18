@@ -9,7 +9,7 @@ import { conceptClause, INDEX_OF_KIND, referenceRecordsAt } from '../globalise/r
 import { indexSummary } from '../globalise/referenceContext.ts';
 import { inventoryDocuments, inventoryPlacements, INVENTORY_SET } from '../globalise/inventory.ts';
 import { inventoryInfo } from '../globalise/scan.ts';
-import { linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
+import { linkedAdvice, linkedDocuments, LINKED_DOCUMENTS } from '../globalise/usage.ts';
 import { fetchJson } from '../util/http.ts';
 import { CAVEATS, json, provenance, READ_ONLY, safe } from './common.ts';
 
@@ -150,7 +150,7 @@ async function usageFor(kind: EntityKind, id: string): Promise<Record<string, un
   }
   return {
     documents_with_a_linked_mention: found.documents,
-    what_is_counted: `${LINKED_DOCUMENTS.record}${kind === 'group' || kind === 'polity' ? '; few mentions of organisations and polities are linked, so also search by name' : ''}`,
+    what_is_counted: [LINKED_DOCUMENTS.record, linkedAdvice(kind, found.documents)].filter(Boolean).join('; '),
     search_hint: `search_documents with entities=["${id}"]`,
   };
 }

@@ -160,9 +160,13 @@ TEXT ANNOTATIONS (inside annotatedText): every tagged WORD says what it is, and 
    (place → place-objects, person → person-objects, ship, group = organisation, polity) or of a
    THESAURUS concept (occupations, statuses, commodities, ship types, document kinds, ...). A search
    by id finds exactly these linked words, in any spelling. How much is linked differs: nearly every
-   document has a linked place, about three in four a linked person, one in four a linked ship;
-   organisations (only the Company and the Heren XVII, in a small part of their mentions) and
-   polities are hardly linked. corpus_statistics gives the current figures.
+   document has a linked place, about three in four a linked person and as many a linked
+   organisation, one in four a linked ship, under one in a hundred a linked polity. The large
+   organisations are linked well (the Company, the Heren XVII, the chambers, the councils in
+   Batavia), but about three in four organisations are linked nowhere, and fewer than half of the
+   words tagged as an organisation are linked to one. Polities are rarely linked: about one in
+   nine, in few documents. corpus_statistics gives the current figures; search_reference_data and
+   get_record give the number of documents per record (0: linked nowhere, search it by name).
  - Events: a word that expresses an event carries its class in the event ontology (75 classes: 57
    dynamic events such as Arriving, Buying, Attacking, and 18 static ones such as Being at a place,
    Having in possession) and the category of that class (seven: Movement & transport; Possession,
@@ -328,8 +332,10 @@ assistant" (${page('aiAssistant', 'checking-the-answers')}).
   relying on them.
   A search by id (place:GLOB2_937, person:Person_26454, entities=[…]) finds the mentions that are
   linked to that record and nothing else: a mention that was not linked is missed. Much is not
-  linked: about one document in four has no linked person, most have no linked ship, and
-  organisations and polities are hardly linked at all (search those by name).
+  linked: about one document in four has no linked person, most have no linked ship, polities are
+  rarely linked, and most organisations nowhere (the large ones are linked well: the Company, the
+  Heren XVII, the councils in Batavia). A record with 0 documents in search_reference_data or
+  get_record is linked nowhere: search it by name.
   A search by name (person:swaardecroon) finds that spelling inside a tagged name, whoever is
   meant: homonyms produce false hits, other spellings are missed.
   Which of the two to rely on is the user's choice. Every search with a record id reports both in
@@ -461,8 +467,8 @@ What the text tags: field:value, field:"more words", field:(a OR b), field:* (an
   origin:javaan              a word derived from a place name (a people, where goods are from);
   origin:GLOB_828            such words linked to this place (Javaan, Javanen, Javaans)
   ship:mijdrecht  ship:gzm_ship0511          a ship by name, or by id
-  organisation:compagnie  organisation:ORG_1  an organisation by name, or by id (few mentions are
-                             linked to an organisation: search by name)
+  organisation:compagnie  organisation:ORG_1  an organisation by name, or by id (the large ones are
+                             linked well, most others nowhere: search those by name)
   polity:Mataram  polity:Polity_96           the words linked to a polity: every polity with that name
                              (or a ruler of that name), or one by id. Few are linked; the name as
                              words is organisation:Mataram or place:Mataram
@@ -618,9 +624,10 @@ const WORKFLOW = `# Research workflow
    (e.g. peper/peeper, slaaf/slaven/slaeven, Coromandel/Choromandel/Cormandel).
 2. Resolve entities first with search_reference_data (ids of places, persons, ships, thesaurus
    concepts; browse_concepts shows the concept hierarchy), then search documents by id: that finds
-   every spelling that the text links to the record. Not every mention is linked (persons in part,
-   organisations and polities hardly). So ask the user, the first time a search uses the id of a
-   person, place, ship, organisation or polity: rely on the links of Globalise only
+   every spelling that the text links to the record. Not every mention is linked (persons in part;
+   the large organisations well, most others nowhere; polities rarely). So ask the user, the first
+   time a search uses the id of a person, place, ship, organisation or polity: rely on the links
+   of Globalise only
    (match_records="links"), or include mentions by name and spelling as well
    ("links_and_names")? Give them the two document counts from record_matching and say what each
    finds and misses; keep to their choice, and say in the answer which was used. For a region

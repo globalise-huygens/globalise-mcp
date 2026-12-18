@@ -1,6 +1,7 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { IndexKey } from '../config.ts';
 import { config, INDICES } from '../config.ts';
+import { LEAST_LINKED } from '../globalise/documentFields.ts';
 import { esSearch } from '../globalise/es.ts';
 import { LruCache } from '../util/cache.ts';
 import { toolCall, UpstreamError } from '../util/http.ts';
@@ -26,7 +27,7 @@ export function provenance(sources: string[], caveats: string[], indexVersions?:
 export const CAVEATS = {
   htr: 'Texts are uncorrected machine transcriptions (HTR) of 17th–18th-century Dutch: expect misreadings and spelling variation; a missing hit is weak evidence.',
   annotations: 'Entity and event tags are generated automatically and contain errors; the links from words to records (places, persons, ships, organisations, polities) and to thesaurus concepts are automatic too and can be wrong or missing (adjectives and misread words are also linked). The index tags every word by itself: where a name starts and ends is not recorded.',
-  links: 'A search by id (a picked record) finds the mentions that the text links to that record, in any spelling, and nothing else: mentions that were not linked are missed (organisations and polities are hardly linked at all), wrong links are included. A search by name finds the words in that spelling inside a tagged name, whoever or whatever is meant: homonyms cause false hits, other spellings are missed.',
+  links: `A search by id (a picked record) finds the mentions that the text links to that record, in any spelling, and nothing else: mentions that were not linked are missed (${LEAST_LINKED}), wrong links are included. A search by name finds the words in that spelling inside a tagged name, whoever or whatever is meant: homonyms cause false hits, other spellings are missed.`,
   concepts: 'profession:, status:, identity:, attribute:, commodity:, shiptype:, document: and concept: find the words that the text links to the concept or to a concept below it (query_interpretation says which concepts); a typed value also finds the word itself inside a mention of that class. A word that is linked to no concept is only found as a word.',
   coverage: 'The corpus is a colonial company archive with uneven coverage across time and places; compare against corpus totals before interpreting counts.',
   regions: 'Regions are built from the place records: coordinates are single points (no boundaries; a large region such as a kingdom or island has one point), "part of" relations are recorded for only some places, and places without coordinates never fall inside a box or radius. Only mentions linked to a place id are found; unlinked or mislinked mentions are missed. Check region.top_linked_places in query_interpretation.',

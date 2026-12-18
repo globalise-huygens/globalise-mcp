@@ -60,6 +60,13 @@ export type RecordLink = 'person' | 'place' | 'ship' | 'group' | 'polity';
 
 export const RECORD_LINKS: readonly RecordLink[] = ['person', 'place', 'ship', 'group', 'polity'];
 
+/**
+ * Which records the text is linked to least, for the notes that say what a search by id misses.
+ * Counted on 18 December 2026: 32 of the 277 polities, in 2,344 documents; 75 of the 270
+ * organisations, in 245,320 of 337,872 (the Company in 217,937; 15 in 1,000 or more).
+ */
+export const LEAST_LINKED = 'polities are rarely linked; large organisations such as the Company, the Heren XVII and the councils in Batavia are linked well, most other organisations nowhere';
+
 /** The seven categories of the event ontology; `concept` is the thesaurus id the text has at every event of the category. */
 export const EVENT_CATEGORIES = {
   movement: { label: 'Movement & transport', dutch: 'Verplaatsing en vervoer', concept: '1259f09e-5379-4629-beb1-0cc94fb413de' },

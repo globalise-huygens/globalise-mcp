@@ -84,6 +84,19 @@ the same structure needs only the variable.
   their spelling. A name finds its words inside a mention of the class of the field. Persons, ships,
   organisations and polities are linked by id since this index: the earlier workaround (matching
   every recorded spelling of a record as a phrase) is gone.
+- **How much is linked** differs per kind, and the texts of the server say so (`LEAST_LINKED` in
+  `src/globalise/documentFields.ts`, the topics of `src/knowledge.ts`). The index was written again
+  under the same name between 13 and 17 December 2026, with the organisations linked. Counted on
+  18 December, of 337,872 documents: a linked place in 97%, a linked person in 75%, a linked
+  organisation in 73% (245,320; 3% before), a linked ship in 25%, a linked polity in 0.7% (2,344).
+  75 of the 270 organisations are linked: the Company (ORG_1) in 217,937 documents (5,393 before),
+  the Batavia High Council of Justice in 42,189, the Heren XVII in 41,994; 15 in 1,000 documents or
+  more, 195 nowhere. In a random sample of 200 documents 45% of the words tagged as an
+  organisation were linked to one (of the mentions about 35%: `corpus_statistics` with
+  `estimate_mentions` estimates both numbers since then). 32 of the 277 polities are linked, Mataram in 1,168 documents
+  and three others in 100 or more. So a search by id is the way for a large organisation, and a
+  search by name for most others and for polities: `documents_with_a_linked_mention` says for
+  every record which of the two it is (`linkedAdvice` in `src/globalise/usage.ts`).
 - A concept is searched with every concept below it (the text has a token for a concept itself). A
   large group (all commodities: 4,100 concepts) is one search; its tokens are divided over `terms`
   queries of at most 30,000 bytes, because the highlighter fails on more.
@@ -119,10 +132,14 @@ place). That finds mentions that were not linked, and homonyms. The linking is a
 spelling can be linked to the wrong record (*Jappan* and *Iafna* to Java): a linked spelling that
 looks like no name of the record is listed as `linked_spellings_not_searched` and not searched.
 Every answer with such a record has `record_matching`: which way was used, the number of documents
-for both, the names and spellings, and an instruction to ask the user which they want. On 12
-December 2026 the Company (ORG_1) had 5,393 documents by its links and 18,069 with its names;
-Hendrick Swaardecroon 8,466 and 9,206; Java (GLOB_828) 72,306 and 79,357; Jan Jansz Lemmet
-(Person_769) 151 and 318 (1,411 when *Jan Jansz* alone was searched as his name). The search link holds
+for both, the names and spellings, and an instruction to ask the user which they want. The choice
+is the same for every kind of record: an organisation is searched as a person is, not as a polity.
+On 18 December 2026 the Company (ORG_1) had 217,937 documents by its links and 220,551 with its
+names (5,393 and 18,069 on 12 December, before its mentions were linked); the Heren XVII (ORG_90)
+41,994 and 42,174; Mataram (Polity_6) 1,168 and 3,106; Hendrick Swaardecroon 8,470 and 9,173; Java
+(GLOB_828) 72,512 and 79,488; Jan Jansz Lemmet (Person_769) 152 and 318 (1,411 on 12 December when
+*Jan Jansz* alone was searched as his name). An organisation that is linked nowhere has 0 for both
+when the texts do not write its recorded names (Batavia District Council, ORG_157). The search link holds
 the query as it was searched, names included (`recordNames`, `resembles` and `withNames` in
 `src/globalise/lookup.ts`). An id that the reference data does not have, and that no text is
 linked to, is refused.
@@ -348,8 +365,10 @@ Configuration (environment variables; `src/config.ts` and `src/http.ts`): `GLOBA
 - Documents index of 10 December 2026: 26,499 documents link *Macassar* to `place:GLOB_819`, whose
   record in `place-objects` is *Hazenspruit*; the index before linked these mentions to
   `GLOB2_E_19` (29,992 documents) and to `GLOB_189`, Makassar (11,426; now 513). The other most
-  linked places agree with their records. Organisations are linked in 3% of the documents and
-  polities in under 1% (the portal's DECISIONS.md 417), so those are searched by name.
+  linked places agree with their records. Until it was written again (13–17 December 2026)
+  organisations were linked in 3% of the documents; since then in 73%, but 195 of the 270
+  organisations nowhere, and polities in under 1% (32 of 277; the portal's DECISIONS.md 417 and
+  454): those are searched by name.
 - The record of a very long document is larger than this server reads (25 MB): 28 MB for
   NL-HaNA_1.04.02_7619_0023-0938 (916 scans), 36 MB for NL-HaNA_1.04.02_9032_1397-4222. The
   translations of its pages are in that record, so `get_document`, `get_scan` and the translation

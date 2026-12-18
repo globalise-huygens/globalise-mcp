@@ -8,7 +8,7 @@
 
 import { z } from 'zod';
 import { compile, localIdOf, type Query } from '../globalise/compile.ts';
-import { FIELD_OF_KIND, fieldOf, hasPart, hasWildcard } from '../globalise/documentFields.ts';
+import { FIELD_OF_KIND, fieldOf, hasPart, hasWildcard, LEAST_LINKED } from '../globalise/documentFields.ts';
 import { parseId, type EntityKind } from '../globalise/ids.ts';
 import { countBody, countOf, esMsearch } from '../globalise/es.ts';
 import { recordNames, regionIds, resolveQuery, withNames, type RecordMatching, type Resolution } from '../globalise/lookup.ts';
@@ -124,7 +124,7 @@ const MAX_DESCRIBED = 8;
 
 const RECORD_MATCHING = {
   links:
-    'links: only the mentions that the Globalise data links to the record, in any spelling. It relies on the automatic linking: mentions that were not linked are missed (organisations and polities are hardly linked), wrong links are included.',
+    `links: only the mentions that the Globalise data links to the record, in any spelling. It relies on the automatic linking: mentions that were not linked are missed (${LEAST_LINKED}), wrong links are included.`,
   links_and_names:
     'links_and_names: also the names of the record and the spellings that the text links to it elsewhere, as words inside a tagged name (of a person, place, ship or organisation), linked or not. It finds mentions that were not linked, and also other persons, places or ships with the same name; a surname alone finds everyone of that name.',
   ask: 'This is the user\'s choice, not yours. Unless the user has already chosen, tell them which of the two this search used and how many documents each finds, and ask whether to rely on the links of Globalise only or to include mentions by name and spelling as well; then pass match_records. Say in your answer which one a finding rests on.',

@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { config, INDICES, type IndexKey } from '../config.ts';
 import { conceptSchemes } from '../globalise/concepts.ts';
 import { countBody, countOf, esMsearch, esSearch, type EsQuery } from '../globalise/es.ts';
-import { ANY_EVENT_TOKENS, categoryToken, classToken, countParts, DATE_BEGIN, DATE_END, ENTITY_CLASSES, EVENT_CATEGORIES, EVENT_TYPES, eventToken, languageName, TRANSLATION_FIELD, type EntityClass, type EventCategory } from '../globalise/documentFields.ts';
+import { ANY_EVENT_TOKENS, categoryToken, classToken, countParts, DATE_BEGIN, DATE_END, ENTITY_CLASSES, EVENT_CATEGORIES, EVENT_TYPES, eventToken, languageName, LEAST_LINKED, TRANSLATION_FIELD, type EntityClass, type EventCategory } from '../globalise/documentFields.ts';
 import { countEstimate } from '../globalise/mentions.ts';
 import { placeGraph } from '../globalise/places.ts';
 import { CAVEATS, indexVersion, json, provenance, READ_ONLY, safe } from './common.ts';
@@ -73,6 +73,8 @@ const MENTION_ESTIMATES: Record<string, { query: EsQuery; description: string }>
   person_names: { query: tagged('per_name'), description: 'mentions tagged as the name of a person' },
   linked_persons: { query: linkedTo('person'), description: 'mentions linked to a person record' },
   linked_ships: { query: linkedTo('ship'), description: 'mentions linked to a ship record' },
+  organisations: { query: tagged('org'), description: 'mentions tagged as an organisation' },
+  linked_organisations: { query: linkedTo('group'), description: 'mentions linked to an organisation record' },
   occupations: { query: tagged('prf'), description: 'mentions tagged as an occupation, rank or title' },
   linked_concepts: { query: linkedTo('thesaurus'), description: 'mentions linked to a thesaurus concept' },
   // As event:* and with_event: the tokens of the categories, which every event of the ontology has.
@@ -82,7 +84,7 @@ const MENTION_ESTIMATES: Record<string, { query: EsQuery; description: string }>
 /** What the indices cannot answer yet, and why. Keep this in step with the indices. */
 const NOT_AVAILABLE = [
   'Most-mentioned persons, ships or concepts across the corpus: the links are stored inside the text field, which cannot be aggregated. Count one at a time with count_mentions, get_record (corpus_usage) or search_reference_data. (Places can be ranked, because their ids are few enough to ask one by one: see place_records.most_mentioned and analyze_distribution dimension "place".)',
-  'Mentions that are linked to no record: a name is tagged wherever it is recognised, but linked only where the data knows who or what is meant. Organisations and polities are hardly linked at all; search those by name.',
+  `Mentions that are linked to no record: a name is tagged wherever it is recognised, but linked only where the data knows who or what is meant. Linked least: ${LEAST_LINKED}; search those by name.`,
   'Places mentioned in the text that have no record in the place index: their mentions cannot be ranked or put on a map.',
   'The participants of an event (who did what to whom, where): the index marks the words that express an event with its class; it does not hold the roles.',
   'Document-level professions: the index has none (professionIdPaths is empty); occupations are found in the text, with profession:.',
